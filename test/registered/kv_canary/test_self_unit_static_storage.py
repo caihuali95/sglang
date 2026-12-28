@@ -25,12 +25,13 @@ from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache import memory_pool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
-from sglang.srt.mem_cache.kv.memory.views import MLAKVView
+from sglang.srt.mem_cache.kv.memory.views import LabelViewSpec, MHAKVView, MLAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
     MHATokenToKVPool,
+    MHATokenToKVPoolFP4,
     MHATokenToKVPoolMXFP8,
     MLATokenToKVPool,
     MLATokenToKVPoolFP4,
@@ -116,7 +117,7 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                         self.assertEqual(band.swa_index_lut.numel(), lut.numel())
                     else:
                         self.assertIsNone(band.swa_index_lut)
-                self.assertFalse(storage.carries_retraction)
+                self.assertFalse(StaticCanaryStorage.retraction_carried(pool))
 
     def test_composite_pool_rejects_unserved_sub_pool_leaf(self):
         """HybridLinearKVPool wrapping an unserved MLA subclass must not be served."""
@@ -135,9 +136,120 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
         pool.layer_router = KVLayerRouter.from_layer_maps(
             pool, [(IdSpaceKind.FULL, fp4_leaf, {1: 0, 3: 1})]
         )
+        self._assert_unsupported(fp4_leaf)
+        self._assert_unsupported(pool)
+        window = _window_pool(self.device, mla=False)
+        full = window.layer_router.view(IdSpaceKind.FULL)
+        swa = window.layer_router.view(IdSpaceKind.SLIDING_WINDOW)
+        for full_view, window_view in ((fp4_leaf, swa), (full, fp4_leaf)):
+            window.layer_router = KVLayerRouter.from_layer_maps(
+                window,
+                [
+                    (IdSpaceKind.FULL, full_view, {}),
+                    (IdSpaceKind.SLIDING_WINDOW, window_view, {0: 0}),
+                ],
+            )
+            self._assert_unsupported(window)
+
+    def _assert_unsupported(self, pool):
         self.assertFalse(StaticCanaryStorage.serves(pool))
         with self.assertRaises(NotImplementedError):
             self._attach(pool, RealKvHashMode.NONE)
+
+    def test_label_support_requires_an_explicit_compatible_view(self):
+        class Separate(MHAKVView):
+            kv_label_view = LabelViewSpec("separate_kv")
+            kv_cache_layout = "nhd"
+            size, page_size = 32, 1
+
+        class Repacked(Separate):
+            pass
+
+        class WrongLayout(Separate):
+            kv_label_view = LabelViewSpec("latent")
+
+        view = Separate()
+        view.k_buffer = [torch.zeros((33, 64), device=self.device)]
+        view.v_buffer = [torch.empty_like(view.k_buffer[0])]
+        view.layer_router = KVLayerRouter.from_layer_maps(
+            view, [(IdSpaceKind.FULL, view, {0: 0})]
+        )
+        (band,) = self._attach(view, RealKvHashMode.ALL)
+        self.assertEqual(
+            band.real_kv_sources[0].tensor.data_ptr(), view.k_buffer[0].data_ptr()
+        )
+        repacked = Repacked()
+        repacked.kv_label_view = Separate.kv_label_view
+        self._assert_unsupported(repacked)
+        self._assert_unsupported(WrongLayout())
+
+    def test_wrapper_requires_exact_routes_even_without_local_layers(self):
+        class Window:
+            kv_label_routing = "full_and_window"
+
+        class Undeclared(Window):
+            pass
+
+        pool = Window()
+        leaf = _mha_pool(self.device)
+        full = (IdSpaceKind.FULL, leaf, {})
+        swa = (IdSpaceKind.SLIDING_WINDOW, leaf, {})
+        self._assert_unsupported(pool)
+        for parts in (
+            [],
+            [full],
+            [full, full],
+            [full, swa, ("extra", leaf, {})],
+            [full, (IdSpaceKind.SLIDING_WINDOW, None, {})],
+        ):
+            pool.layer_router = KVLayerRouter.from_layer_maps(pool, parts)
+            self._assert_unsupported(pool)
+        pool.layer_router = KVLayerRouter.from_layer_maps(pool, [full, swa])
+        self.assertEqual(self._attach(pool, RealKvHashMode.NONE), ())
+        unmarked = Undeclared()
+        unmarked.layer_router = pool.layer_router
+        self._assert_unsupported(unmarked)
+
+    def test_window_only_draft_keeps_the_live_slot_mapping(self):
+        pool = _window_pool(self.device, mla=False, window_only=True)
+        (band,) = attach_bands(
+            pool=pool,
+            config=self.config,
+            device=self.device,
+            kv_token_id_vs_position_offset=1,
+        )
+        self.assertIs(band.kind, PoolKind.SWA)
+        self.assertEqual(band.kv_token_id_vs_position_offset, 1)
+        ids = torch.tensor([22], device=self.device)
+        for slot in (5, 6):
+            pool.full_to_swa_index_mapping[22] = slot
+            self.assertEqual(band.resolve_rows(ids).item(), slot)
+
+    def test_mha_fp4_fingerprints_packed_bytes_without_scales(self):
+        for mode in (RealKvHashMode.ALL, RealKvHashMode.PARTIAL):
+            for fold_v in (False, True):
+                with self.subTest(mode=mode, fold_v=fold_v):
+                    pool = _mha_pool(
+                        self.device, MHATokenToKVPoolFP4, dtype=torch.uint8
+                    )
+                    rows = [pool.k_buffer[0][1], pool.v_buffer[0][1]]
+                    for row in rows:
+                        row.random_()
+                    (band,) = self._attach(pool, mode, fold_v=fold_v)
+                    width = 16 if mode == RealKvHashMode.PARTIAL else None
+                    raw = [
+                        bytes(row.flatten()[:width].tolist())
+                        for row in rows[: 2 if fold_v else 1]
+                    ]
+                    expected = to_signed_int64(_fold_by_hand(raw))
+                    for scale in (0, 1):
+                        pool.k_scale_buffer[0][1].fill_(scale)
+                        pool.v_scale_buffer[0][1].fill_(scale)
+                        _seal_chain(band, slots=[1], mode=mode)
+                        self.assertEqual(
+                            read_slot_fields(canary_buf=band.labels, slot_idx=1)[3],
+                            expected,
+                        )
 
     def _attach(self, pool, mode, *, fold_v=False):
         return attach_bands(
@@ -397,7 +509,9 @@ def _dsa_pool(
         )
 
 
-def _window_pool(device, *, mla: bool, dsa: bool = False) -> SWAKVPool:
+def _window_pool(
+    device, *, mla: bool, dsa: bool = False, window_only: bool = False
+) -> SWAKVPool:
     page_size = _DSA_PAGE_SIZE if dsa else 1
     size = 2 * page_size if dsa else 32
     if mla:
@@ -423,7 +537,7 @@ def _window_pool(device, *, mla: bool, dsa: bool = False) -> SWAKVPool:
         head_num=0 if mla else 2,
         head_dim=0 if mla else 64,
         swa_attention_layer_ids=[0],
-        full_attention_layer_ids=[1],
+        full_attention_layer_ids=[] if window_only else [1],
         device=device,
         **kwargs,
     )

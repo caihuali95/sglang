@@ -1,14 +1,9 @@
-"""What the canary core knows of where its labels live.
-
-A band is one chain of labels over one sub-pool's slots. A storage backend
-hands out its bands and says which copy paths carry their labels; the core
-reads and writes labels only through the bands it is given.
-"""
+"""A band holds one chain of canary labels for a KV sub-pool."""
 
 from __future__ import annotations
 
 from enum import IntEnum
-from typing import Optional, Protocol
+from typing import Optional
 
 import msgspec
 import torch
@@ -58,10 +53,3 @@ class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
             first_slot=self.first_slot,
             num_label_rows=num_label_rows(self.labels),
         )
-
-
-class CanaryStorage(Protocol):
-    def bands(self) -> tuple[CanaryBand, ...]: ...
-
-    @property
-    def carries_retraction(self) -> bool: ...

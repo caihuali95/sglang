@@ -4,6 +4,7 @@ band, beside the pool."""
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -20,34 +21,43 @@ from sglang.srt.kv_canary.storage.api import (
     PoolKind,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
-from sglang.srt.mem_cache.memory_pool import (
-    DSATokenToKVPool,
-    HybridLinearKVPool,
-    KVCache,
-    MHATokenToKVPool,
-    MHATokenToKVPoolFP4,
-    MHATokenToKVPoolMXFP8,
-    MLATokenToKVPool,
+from sglang.srt.mem_cache.kv.memory.views import (
+    MHAKVView,
+    MLAKVView,
+    label_routing,
+    label_view_spec,
 )
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.memory_pool import KVCache
 
 logger = logging.getLogger(__name__)
 
-# Match physical leaf pools and composite wrappers exactly. A hybrid linear
-# pool exposes only its attention layers to the canary.
-_SERVED_LEAF_POOLS: tuple[type, ...] = (
-    MHATokenToKVPool,
-    MHATokenToKVPoolFP4,
-    MHATokenToKVPoolMXFP8,
-    MLATokenToKVPool,
-    DSATokenToKVPool,
-)
-_SERVED_POOLS: tuple[type, ...] = (
-    *_SERVED_LEAF_POOLS,
-    SWAKVPool,
-    HybridLinearKVPool,
-)
+
+def _routed_role_views(pool: KVCache) -> tuple[tuple[str, object], ...] | None:
+    """Resolve the complete wrapper, including roles with no local layers."""
+    kind = label_routing(pool)
+    if kind is None:
+        return None
+    roles = (IdSpaceKind.FULL,)
+    if kind == "full_and_window":
+        roles += (IdSpaceKind.SLIDING_WINDOW,)
+    router = getattr(pool, "layer_router", None)
+    if router is None or len(router.sub_pools()) != len(roles):
+        return None
+    pairs = []
+    for role in roles:
+        part = router.sub_pool(role)
+        if part is None or part.name != role:
+            return None
+        try:
+            view = router.view(role)
+        except KeyError:
+            return None
+        if view is None:
+            return None
+        pairs.append((role, view))
+    return tuple(pairs)
 
 
 class StaticCanaryStorage:
@@ -56,32 +66,19 @@ class StaticCanaryStorage:
     sub-pool's band translates token ids through the pool's full-to-window
     table. MHA and MLA sub-pools differ only in the rows a band fingerprints."""
 
-    def __init__(
-        self, *, bands: tuple[CanaryBand, ...], carries_retraction: bool = False
-    ) -> None:
+    def __init__(self, *, bands: tuple[CanaryBand, ...]) -> None:
         self._bands = bands
-        self._carries_retraction = carries_retraction
 
     def bands(self) -> tuple[CanaryBand, ...]:
         return self._bands
 
-    @property
-    def carries_retraction(self) -> bool:
-        return self._carries_retraction
-
     @staticmethod
     def serves(pool: KVCache) -> bool:
-        if type(pool) in _SERVED_LEAF_POOLS:
+        if label_view_spec(pool) is not None:
             return True
-        if type(pool) not in _SERVED_POOLS:
-            return False
-        router = getattr(pool, "layer_router", None)
-        if router is None:
-            return False
-        return all(
-            type(router.view(sp.name)) in _SERVED_LEAF_POOLS
-            for sp in router.sub_pools()
-            if sp.layer_ids
+        pairs = _routed_role_views(pool)
+        return pairs is not None and all(
+            label_view_spec(view) is not None for _, view in pairs
         )
 
     @staticmethod
@@ -102,14 +99,13 @@ class StaticCanaryStorage:
         ``kv_token_id_vs_position_offset`` goes into every
         band (0 for a target pool; 1 for a draft pool, whose input-ids rotation
         shifts the slot-to-token mapping by one)."""
-        if not cls.serves(pool):
+        router = getattr(pool, "layer_router", None)
+        if router is None or not cls.serves(pool):
             raise NotImplementedError(
-                f"kv-canary: no label storage for pool class {type(pool).__name__}; "
-                f"served: {sorted(c.__name__ for c in _SERVED_POOLS)}"
+                f"kv-canary: no label storage for pool class {type(pool).__name__}"
             )
         retraction = cls.retraction_carried(pool)
         read_bytes = resolve_real_kv_read_bytes(config)
-        router = pool.layer_router
         bands = tuple(
             _band(
                 pool,
@@ -141,7 +137,7 @@ class StaticCanaryStorage:
             kv_token_id_vs_position_offset,
             retraction,
         )
-        return cls(bands=bands, carries_retraction=retraction)
+        return cls(bands=bands)
 
 
 def _band(
@@ -160,7 +156,7 @@ def _band(
     )
     swa_lut = None
     if window:
-        swa_lut = pool.full_to_swa_index_mapping
+        swa_lut = getattr(pool, "full_to_swa_index_mapping", None)
         if swa_lut is None:
             raise ValueError(
                 "kv-canary: sliding-window band requires registered "
@@ -183,21 +179,22 @@ def _slots_and_sources(
     """A view's slot count and the bytes its labels fingerprint: the first
     layer's K (and V when folded) of an MHA view, the first layer's latent rows
     of an MLA view, and a DSA view's index keys too."""
-    if not isinstance(view, (MHAKVView, MLAKVView)):
+    spec = label_view_spec(view)
+    if spec is None:
         raise NotImplementedError(
             f"kv-canary: sub-pool {sub_pool!r} of {type(pool).__name__} keeps its rows "
             f"in a {type(view).__name__}; labels cover MHA and MLA rows only"
         )
     # The pool's slots: an HND or vectorized_5d buffer's leading dim counts pages.
     num_slots = view.size + view.page_size
-    if isinstance(view, MHAKVView):
+    if spec.rows == "separate_kv":
         return num_slots, _mha_sources(view, read_bytes=read_bytes, fold_v=fold_v)
     if read_bytes == 0:
         return num_slots, ()
     sources = make_row_source(
         layer_buffer=_first_kept_layer(view.kv_buffer), read_bytes=read_bytes
     )
-    if isinstance(view, DSATokenToKVPool):
+    if spec.rows == "indexed_latent":
         sources += _index_key_source(view, read_bytes=read_bytes)
     return num_slots, sources
 
@@ -289,9 +286,7 @@ def _chunk_segments(
     )
 
 
-def _index_key_source(
-    pool: DSATokenToKVPool, *, read_bytes: int
-) -> tuple[RealKvSource, ...]:
+def _index_key_source(pool: MLAKVView, *, read_bytes: int) -> tuple[RealKvSource, ...]:
     """Read one index key per slot, excluding the scales at the end of each page."""
     from sglang.srt.layers.attention.dsa.utils import (
         aiter_can_use_preshuffle_paged_mqa,
