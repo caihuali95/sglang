@@ -1720,7 +1720,7 @@ class KVCacheConfigurator:
             decision,
             placement=msgspec.structs.replace(
                 decision.placement,
-                source=(draft_model_config.model_path, draft_model_config.revision),
+                source=self.draft_producer,
             ),
         )
 

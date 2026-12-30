@@ -7900,6 +7900,9 @@ class Scheduler(
                 ),
             )
 
+        if (error := self.weight_updater.storage_attach_error()) is not None:
+            return AttachHiCacheStorageReqOutput(success=False, message=error)
+
         if not hasattr(self.tree_cache, "attach_storage_backend"):
             return AttachHiCacheStorageReqOutput(
                 success=False,

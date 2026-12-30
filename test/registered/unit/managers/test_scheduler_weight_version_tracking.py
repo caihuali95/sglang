@@ -232,6 +232,9 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
                     new_version
                 ),
                 wait_for_launched_forward=lambda: None,
+                # static pools, and no HiCache storage attached
+                token_to_kv_pool_allocator=SimpleNamespace(storage=None),
+                enable_hicache_storage=False,
             ),
         )
 
@@ -302,6 +305,97 @@ class TestDerivedDraftWeightDirectWrite(_WeightUpdaterManagerTestBase):
         self.assertIsNone(
             manager._derived_copy_write_error(runners, named, None, "draft")
         )
+
+
+class TestFusedDraftWeightUpdate(_WeightUpdaterManagerTestBase):
+    """A draft fused into the target's pool has its KV pages, written from the
+    target's hidden states, filed in HiCache storage (L3) under the weights
+    the server loaded."""
+
+    storage_attached = False
+    fused = True
+
+    def _build_manager(self, target, draft):
+        manager = super()._build_manager(target, draft)
+        hosts = ("full",) if self.fused else ()
+        manager.scheduler.token_to_kv_pool_allocator = SimpleNamespace(
+            storage=SimpleNamespace(draft_hosting_sub_pools=lambda: hosts)
+        )
+        manager.scheduler.enable_hicache_storage = self.storage_attached
+        manager.flush_cache = Mock(return_value=True)
+        return manager
+
+    def test_attached_storage_refuses_updates_of_either_model_before_any_write(self):
+        """With storage attached, an update of the draft or of the target, whose
+        hidden states the draft's pages are written from, is refused before
+        any runner is touched or the cache flushed: through a disk update, a
+        weight-update session or a platform transport. The persisted pages
+        stay as they were."""
+        self.storage_attached = True
+        for selector in ("target", "draft", "all"):
+            with self.subTest(selector=selector):
+                target, draft = _runner(), _runner()
+                manager = self._manager(target, draft, session=False)
+                if selector == "all":
+                    output = manager.update_weights_from_disk(_request())
+                    self.assertFalse(output.success)
+                    self.assertIn("Refusing to update", output.message)
+                result = manager.begin_weight_update(
+                    BeginWeightUpdateReqInput(selector=selector)
+                )
+                self.assertFalse(result.success)
+                self.assertIsNone(manager._session)
+                # A platform transport may write parameters itself: refused
+                # before it runs.
+                handler = Mock(return_value=[])
+                platform = patch(
+                    "sglang.srt.managers.scheduler_components.weight_updater.current_platform",
+                    SimpleNamespace(
+                        get_weight_update_handlers=lambda: {"ici": handler}
+                    ),
+                )
+                with platform:
+                    manager._session = _WeightUpdateSession(selector=selector)
+                    plugin = manager.plugin_weight_update(
+                        PluginWeightUpdateReqInput(handler="ici", selector=selector)
+                    )
+                    manager._session = None
+                self.assertFalse(plugin.success)
+                handler.assert_not_called()
+                for runner in (target, draft):
+                    runner.weight_updater.update_weights_from_disk.assert_not_called()
+                    runner.weight_updater.begin_weight_update.assert_not_called()
+                manager.flush_cache.assert_not_called()
+                self.assertIsNone(manager.storage_attach_error())
+        self.assertEqual(self.recorded, [])
+
+    def test_an_update_without_storage_refuses_a_later_attach(self):
+        """An update of either model admitted with no storage attached leaves
+        the pool's L3 name naming weights the pages may no longer come from,
+        so attaching storage is then refused, before the backend is touched."""
+        for selector in ("target", "draft"):
+            with self.subTest(selector=selector):
+                manager = self._manager(_runner(), _runner(), session=False)
+                self.assertIsNone(manager.storage_attach_error())
+                result = manager.begin_weight_update(
+                    BeginWeightUpdateReqInput(selector=selector)
+                )
+                self.assertTrue(result.success)
+                self.assertIn("Restart the server", manager.storage_attach_error())
+
+    def test_a_plan_without_a_fused_draft_updates_freely(self):
+        """A plan whose target pool holds no draft pages, as with a draft
+        keeping its KV in a pool of its own, keeps its updates and attaches
+        as they were."""
+        self.storage_attached, self.fused = True, False
+        for selector in ("target", "draft", "all"):
+            with self.subTest(selector=selector):
+                manager = self._manager(_runner(), _runner(), session=False)
+                result = manager.begin_weight_update(
+                    BeginWeightUpdateReqInput(selector=selector)
+                )
+                self.assertTrue(result.success)
+                self.assertIsNone(manager.storage_attach_error())
 
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
@@ -771,6 +865,8 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
         scheduler.wait_for_launched_forward = partial(
             Scheduler.wait_for_launched_forward, scheduler
         )
+        scheduler.token_to_kv_pool_allocator = SimpleNamespace(storage=None)
+        scheduler.enable_hicache_storage = False
         manager.scheduler = scheduler
         return manager
 
