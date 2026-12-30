@@ -220,7 +220,7 @@ _BOOL_CONFIG_RULES: tuple[tuple[str, str], ...] = (
 )
 
 
-def _physical_row_refusals(backend, path: str) -> list[str]:
+def _physical_row_refusals(backend, path: str, *, anchored: bool = False) -> list[str]:
     """Check the actual dispatcher and all reachable KV readers."""
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 
@@ -244,8 +244,29 @@ def _physical_row_refusals(backend, path: str) -> list[str]:
     ):
         if getattr(backend, flag, False):
             reasons.append(f"{path} {name} has no supported row view")
-    for i, child in enumerate(backend.window_capacity_children()):
-        reasons.extend(_physical_row_refusals(child, f"{path} child {i}"))
+    children = backend.window_capacity_children()
+    if anchored and not children:
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+
+        if (
+            not isinstance(backend, FlashAttentionBackend)
+            or getattr(backend, "fa_impl_ver", None) != 4
+        ):
+            reasons.append(
+                f"{path} {type(backend).__name__}: window_anchor_at_start requires FA4 MHA"
+            )
+        elif getattr(backend, "use_mla", False):
+            reasons.append(f"{path} window_anchor_at_start is unsupported on MLA")
+        elif getattr(backend, "mxfp8_via_bf16", False):
+            reasons.append(
+                f"{path} window_anchor_at_start is unsupported with mxfp8_via_bf16"
+            )
+    for i, child in enumerate(children):
+        reasons.extend(
+            _physical_row_refusals(child, f"{path} child {i}", anchored=anchored)
+        )
     return reasons
 
 
@@ -255,6 +276,7 @@ def _mode_route_refusals(
     *,
     modes: Sequence[object],
     sub_pools: Sequence[str],
+    anchored: bool = False,
 ) -> list[str]:
     """Query the resolved concrete backend for every reachable (mode, sub_pool)."""
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -264,6 +286,10 @@ def _mode_route_refusals(
     reasons: list[str] = []
     for mode in modes:
         resolved = backend.resolve(mode)
+        if anchored and resolved is not backend:
+            reasons.extend(
+                _physical_row_refusals(resolved, f"{path} ({mode.name})", anchored=True)
+            )
         if not isinstance(resolved, AttentionBackend):
             reasons.append(
                 f"{path} ({mode.name}): {type(backend).__name__} resolved to "
@@ -281,7 +307,13 @@ def _runner_physical_row_refusals(runner) -> list[str]:
     from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
-    reasons = _physical_row_refusals(runner.attn_backend, "attention")
+    model = getattr(runner, "model", None)
+    anchored = model is not None and any(
+        getattr(layer, "window_anchor_at_start", False) for layer in model.modules()
+    )
+    reasons = _physical_row_refusals(
+        runner.attn_backend, "attention", anchored=anchored
+    )
     sub_pools = tuple(b.sub_pool for b in runner.canary_manager._bands) or (
         IdSpaceKind.FULL,
     )
@@ -298,24 +330,26 @@ def _runner_physical_row_refusals(runner) -> list[str]:
             attn_modes += (ForwardMode.TARGET_VERIFY,)
     reasons.extend(
         _mode_route_refusals(
-            runner.attn_backend, "attention", modes=attn_modes, sub_pools=sub_pools
+            runner.attn_backend,
+            "attention",
+            modes=attn_modes,
+            sub_pools=sub_pools,
+            anchored=anchored,
         )
     )
-    model = getattr(runner, "model", None)
-    if model is not None and any(
-        getattr(layer, "window_anchor_at_start", False) for layer in model.modules()
-    ):
-        reasons.append("attention with the window anchored at the start")
     if draft is not None:
         for step, backend in enumerate(draft.attn_backends):
             step_path = f"draft step {step}"
-            reasons.extend(_physical_row_refusals(backend, step_path))
+            reasons.extend(
+                _physical_row_refusals(backend, step_path, anchored=anchored)
+            )
             reasons.extend(
                 _mode_route_refusals(
                     backend,
                     step_path,
                     modes=(ForwardMode.DECODE,),
                     sub_pools=sub_pools,
+                    anchored=anchored,
                 )
             )
     return list(dict.fromkeys(reasons))

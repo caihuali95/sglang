@@ -219,6 +219,27 @@ class FlashAttentionMetadata:
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
 
 
+def anchored_window_prefix_len(sliding_window_size: int) -> int:
+    """Cached prefix tokens visible to a block-anchored SWA layer.
+
+    Block-anchored bidirectional windows anchor every query in the block at the
+    block's first query position ``cache_len - query_len``, reading one extra
+    cached token past ``sliding_window_size`` (``window_left + 1``).
+    """
+    return int(sliding_window_size) + 1
+
+
+def anchored_window_start(
+    cache_seqlens: torch.Tensor,
+    query_lens: torch.Tensor,
+    sliding_window_size: int,
+) -> torch.Tensor:
+    """Earliest cached position visible to a block-anchored SWA layer."""
+    return (
+        cache_seqlens - query_lens - anchored_window_prefix_len(sliding_window_size)
+    ).clamp(min=0)
+
+
 class FlashAttentionBackend(AttentionBackend):
     """FlashAttention backend implementation.
 
@@ -2393,12 +2414,13 @@ class FlashAttentionBackend(AttentionBackend):
                 first = self._anchor_first_layer[anchor_key] = layer.layer_id
             if layer.layer_id == first or anchor_key not in anchor_cache:
                 query_lens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
-                start = (
-                    cache_seqlens - query_lens - (layer.sliding_window_size + 1)
-                ).clamp(min=0)
+                prefix_window = anchored_window_prefix_len(layer.sliding_window_size)
+                start = anchored_window_start(
+                    cache_seqlens, query_lens, layer.sliding_window_size
+                )
                 width = min(
                     page_table.shape[1] * self.page_size,
-                    max_seqlen_q + layer.sliding_window_size + 1,
+                    max_seqlen_q + prefix_window,
                 )
                 offsets = start[:, None].to(torch.int64) + torch.arange(
                     width, device=page_table.device
