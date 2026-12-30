@@ -20,7 +20,7 @@ from sglang.srt.mem_cache.kv.decl import (
     StateGeometry,
     kv_layer_decls,
 )
-from sglang.srt.mem_cache.kv.layout.mla import LayerMajorMLAView
+from sglang.srt.mem_cache.kv.layout.mla import LayerMajorMLAView, MLAView
 from sglang.srt.mem_cache.kv.layout.unit import LAYER_MAJOR, TOKEN_MAJOR
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
@@ -84,21 +84,23 @@ class TestPageArithmetic(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "layer_major"):
             plan_kv_storage(decls, page_size=_PAGE)
 
-    def test_layer_major_view_needs_the_packed_format(self):
-        """Only packed FP8 rows with block scales have a layer-major reader."""
-        plain = MLAGeometry(
-            kv_lora_rank=8, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16
+    def test_a_layer_major_page_keeps_plain_rows_for_the_paged_view(self):
+        """Packed FP8 rows with block scales have a layer-major reader of their
+        own (`LayerMajorMLAView`); plain rows on a layer-major page are read by
+        page through `MLAView`. The builder picks the view by the rows'
+        format."""
+        _, storage = _build(
+            kv_layer_decls(
+                full_layer_ids=(0,),
+                full_geometry=MLAGeometry(
+                    kv_lora_rank=8, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16
+                ),
+            ),
+            page_size=16,
         )
-        plan = plan_kv_storage(_decls(), page_size=_PAGE, layer_major={"full"})
-        refused = "stored only in the 'fp8_ds_mla' row format"
-        with self.assertRaisesRegex(ValueError, refused):
-            LayerMajorMLAView(
-                arena=None,
-                sub_pool="full",
-                layout=plan.unit_layout("full"),
-                geometry=plain,
-                model_layer_ids=(0, 2, 4),
-            )
+        view = storage.view("full")
+        self.assertIs(type(view), MLAView)
+        self.assertTrue(view.paged_kv_only)
 
 
 def _latent_decls(
@@ -234,7 +236,7 @@ class TestTheLatentRowsAPlanAdmits(CustomTestCase):
         reason = str(viewed.exception)
         self.assertEqual(
             reason,
-            "layer-major latent rows are stored only in the 'fp8_ds_mla' row "
+            "layer-major latent rows are plain or stored in the 'fp8_ds_mla' row "
             "format; got 'fp8_unknown'",
         )
         with patch.object(build, "KVArena") as arena:
