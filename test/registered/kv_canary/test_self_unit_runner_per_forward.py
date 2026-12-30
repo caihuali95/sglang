@@ -1043,6 +1043,15 @@ class TestNestedModelForwardBracketing(CustomTestCase):
         tripping SimplePhaseChecker or chain-position asserts, keep device flag
         addresses stable inside the captured graph, and restore both checks for
         subsequent replay."""
+        self._check_late_capture(draft=False)
+
+    def test_draft_stride_keeps_prefix_verification_in_replay(self):
+        """Capturing on an unsampled step must still detect corruption on replay."""
+        self._check_late_capture(draft=True)
+
+    def _check_late_capture(self, *, draft):
+        from dataclasses import replace
+
         from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
         from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
         from sglang.test.kv_canary.runner_test_base import make_perturb_config
@@ -1061,7 +1070,11 @@ class TestNestedModelForwardBracketing(CustomTestCase):
 
         manager = CanaryManager(
             backend_provider=lambda: _TableBackend(),
-            config=make_config(mode=CanaryMode.LOG, enable_verify_token_assert=False),
+            config=replace(
+                make_config(mode=CanaryMode.LOG, enable_verify_token_assert=False),
+                draft_verify_stride=3 if draft else 1,
+            ),
+            is_eagle_draft_decode=draft,
             perturb_config=make_perturb_config(),
             bands=(band,),
             device=device,
@@ -1172,6 +1185,16 @@ class TestNestedModelForwardBracketing(CustomTestCase):
             int(manager._device_state.violation_log.violation_write_index.item()), 0
         )
         self.assertEqual(int(sfm.phase_checker._phase.item()), 0)
+
+        if draft:
+            band.labels[3].zero_()
+            with manager.with_ops_outside_graph(
+                single_forward_indices=[0], maybe_inaccurate_forward_batch=fb_cap
+            ):
+                graph.replay()
+            self.assertGreater(
+                manager._device_state.violation_log.violation_write_index.item(), 0
+            )
 
 
 if __name__ == "__main__":

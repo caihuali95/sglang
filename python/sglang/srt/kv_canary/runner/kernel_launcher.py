@@ -4,13 +4,8 @@ from typing import Callable
 
 import torch
 
-from sglang.kernels.ops.kv_canary.consts import (
-    RealKvHashMode,
-)
-from sglang.kernels.ops.kv_canary.plan.offsets_kernel import (
-    launch_plan_offsets_kernel,
-    snapshot_stores,
-)
+from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
+from sglang.kernels.ops.kv_canary.plan.offsets_kernel import launch_plan_offsets_kernel
 from sglang.kernels.ops.kv_canary.verify import (
     CanaryLaunchTag,
     ForwardChecks,
@@ -40,9 +35,6 @@ def invoke_plan(
     if swa_window_size and out_cache_loc.numel() and rows.stores is None:
         raise ValueError("Missing physical window write slice")
     stores = rows.stores if rows.stores is not None else out_cache_loc
-    snapshot_stores(
-        stores, write_rows, first_slot, num_label_rows, out_cache_loc.numel()
-    )
     launch_plan_offsets_kernel(
         req_pool_indices=plan_input.req_pool_indices,
         prefix_lens=plan_input.prefix_lens,
@@ -63,6 +55,7 @@ def invoke_plan(
         row_layout=verify_plan.row_layout,
         first=first_slot,
         limit=num_label_rows,
+        stores=(stores, write_rows),
     )
 
 
@@ -80,6 +73,7 @@ def launch_endpoints_per_forward(
     real_kv_hash_mode: RealKvHashMode,
     enable_verify_token_assert: bool,
     skip_unknown_stored_token: bool = False,
+    skip_verify: bool = False,
 ) -> None:
     if expected_inputs is not None and (
         expected_inputs.tokens.shape != inputs.input_ids.shape
@@ -110,6 +104,7 @@ def launch_endpoints_per_forward(
             violation_log=violation_log,
             real_kv_hash_mode=real_kv_hash_mode,
             skip_unknown_stored_token=skip_unknown_stored_token,
+            skip_verify=skip_verify,
         )
 
 

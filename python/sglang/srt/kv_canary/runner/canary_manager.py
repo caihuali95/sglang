@@ -10,12 +10,11 @@ import torch
 
 from sglang.kernels.ops.kv_canary.canary_info import launch_canary_info_kernel
 from sglang.kernels.ops.kv_canary.consts import (
-    CANARY_FIELD_PREV_HASH,
     TOKEN_TO_KV_SLOT_PADDING,
 )
-from sglang.kernels.ops.kv_canary.label_rows import (
-    as_label_rows,
-    needs_page_addressing,
+from sglang.kernels.ops.kv_canary.plan.offsets_kernel import (
+    gather_fixed_candidate_hashes,
+    gather_ragged_candidate_hashes,
 )
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, CanaryPass
 from sglang.kernels.ops.kv_canary.write import WritePlan
@@ -87,6 +86,7 @@ class CanaryManager:
         self.config = config
         self._outer_step_counter: int = 0
         self._candidate_width = 0
+        self._candidate_ragged_tokens = 0
         self._failed: bool = False
         self._init_finished: bool = False
         self._last_launch_read_shared_tables_after_forward: bool = False
@@ -95,13 +95,18 @@ class CanaryManager:
 
         self._bands: tuple[CanaryBand, ...] = tuple(bands)
         self._launch_capacities = launch_capacities
-        # Sampling and the forward must use the same full band's physical rows.
-        self._canary_info_band: int | None = None
+        self._req_to_token_pool = req_to_token_pool
+        self._swa_window_size = swa_window_size
+        self._full_band_index = next(
+            (i for i, band in enumerate(self._bands) if band.kind is PoolKind.FULL),
+            None,
+        )
+        self._canary_info_band = (
+            self._full_band_index
+            if config.enable_info and not is_eagle_draft_decode
+            else None
+        )
         if config.enable_info and not is_eagle_draft_decode:
-            self._canary_info_band = next(
-                (i for i, band in enumerate(self._bands) if band.kind is PoolKind.FULL),
-                None,
-            )
             assert self._canary_info_band is not None, (
                 "KvCanaryInfo requires a FULL pool group"
             )
@@ -113,6 +118,16 @@ class CanaryManager:
         step_status = torch.zeros(1 + num_sfms, dtype=torch.int32, device=device)
         self._delayed_status = DelayedHostInts(step_status)
         self._status_indices: tuple[int, ...] = ()
+        if is_eagle_draft_decode and config.draft_verify_stride > 1:
+            logger.warning(
+                "kv-canary: runner=%s using diagnostic draft_verify_stride=%d "
+                "(reduced coverage: draft prefix verification runs every %d "
+                "non-captured steps; draft rows overwritten or evicted between "
+                "strided checks are not verified).",
+                runner_label,
+                config.draft_verify_stride,
+                config.draft_verify_stride,
+            )
         self._device_state = CanaryDeviceState.allocate(
             config=config,
             device=device,
@@ -123,16 +138,14 @@ class CanaryManager:
         # (synthetic positions trip the +1 invariant). mark_init_finished() sets it to 1.
         self._device_state.enable_chain_position_assert.fill_(0)
 
-        self._endpoints: tuple[CanaryEndpoint, ...] = tuple(
-            endpoint
+        # A band owns its endpoints even if another band has the same kind.
+        self._band_endpoints: tuple[tuple[CanaryEndpoint, ...], ...] = tuple(
+            build_endpoints_from_group(group=group, device_state=self._device_state)
             for group in self._bands
-            for endpoint in build_endpoints_from_group(
-                group=group, device_state=self._device_state
-            )
         )
         self._active_tags: tuple[CanaryLaunchTag, ...] = tuple(
             sorted(
-                {endpoint.kernel_kind for endpoint in self._endpoints},
+                {ep.kernel_kind for group in self._band_endpoints for ep in group},
                 key=lambda tag: tag.value,
             )
         )
@@ -162,7 +175,7 @@ class CanaryManager:
             config=config,
             device_state=self._device_state,
             bands=self._bands,
-            endpoints=self._endpoints,
+            band_endpoints=self._band_endpoints,
             outer_step_counter_getter=self._get_outer_step_counter,
         )
         self._perturb_manager = PerturbManager(
@@ -215,7 +228,7 @@ class CanaryManager:
                 device=device,
                 device_state=self._device_state,
                 bands=self._bands,
-                endpoints=self._endpoints,
+                band_endpoints=self._band_endpoints,
                 table_shape=req_to_token_pool.req_to_token.shape,
                 swa_window_size=swa_window_size,
                 workspace=self._workspace,
@@ -224,6 +237,7 @@ class CanaryManager:
                 swa_divergence_report=self._swa_divergence_report,
                 is_eagle_draft_decode=is_eagle_draft_decode,
                 info_band_index=self._canary_info_band,
+                outer_step_counter_getter=self._get_outer_step_counter,
             )
             for index in range(num_sfms)
         )
@@ -236,7 +250,9 @@ class CanaryManager:
     def prefix_generation(self) -> int:
         return self._outer_step_counter
 
-    def prefix_result(self, before: int, lanes: int) -> torch.Tensor | None:
+    def prefix_result(
+        self, before: int, lanes: int
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
         if (
             getattr(self, "_failed", False)
             or self._workspace.observations is None
@@ -244,35 +260,45 @@ class CanaryManager:
         ):
             return None
         observed = self._workspace.observations[:, :lanes]
-        width = self._candidate_width
+        ragged_tokens = getattr(self, "_candidate_ragged_tokens", 0)
+        if ragged_tokens > 0:
+            # Device-only ragged capture: clone observations, per-lane exclusive
+            # write offsets (e.g. [0, 3, 4, 8]), and gather the packed candidate
+            # prev_hashes in one fused kernel per band with zero intermediate
+            # allocations. CPU selects the truncated committed end later.
+            pairs = observed.clone(memory_format=torch.contiguous_format)
+            offsets = (
+                self._workspace.write_plans[0]
+                .write_offsets[: lanes + 1]
+                .clone(memory_format=torch.contiguous_format)
+            )
+            hashes = observed.new_empty((len(self._bands), ragged_tokens))
+            for i, band in enumerate(self._bands):
+                gather_ragged_candidate_hashes(
+                    labels=band.labels,
+                    write_rows=self._workspace.write_rows[i],
+                    out=hashes[i],
+                    num_tokens=ragged_tokens,
+                )
+            return pairs, offsets, hashes
+        width = getattr(self, "_candidate_width", 0)
         if not width:
             return observed
         # Top-k 1 only. The label at p already holds H(p), and the last
-        # sealed row supplied H(P + width). Save this short range now:
-        # grammar and stop conditions can shorten acceptance on the host.
-        # Never re-read req_to_token or rely on rejected KV surviving commit.
+        # sealed row supplied H(P + width). One fused kernel per band packs
+        # [observed_end, H(P), ..., H(P + width - 1), H(P + width)] directly
+        # into the owned output tensor so grammar/stop truncation stays safe
+        # without extra per-band intermediate allocations.
         output = observed.new_empty((len(self._bands), lanes, width + 2))
-        output[:, :, 0] = observed[:, :, 0]
-        output[:, :, -1] = observed[:, :, 1]
         for i, band in enumerate(self._bands):
-            ids = self._workspace.write_rows[i][: lanes * width]
-            label_rows = as_label_rows(band.labels)
-            rows = label_rows.view(torch.int64)
-            valid_ids = ids.clamp(0, rows.shape[0] * rows.shape[1] - 1)
-            # A negative result status invalidates the entire range.
-            if not needs_page_addressing(label_rows):
-                hashes = (
-                    rows[:, :, CANARY_FIELD_PREV_HASH]
-                    .view(-1)
-                    .index_select(0, valid_ids)
-                )
-            else:
-                hashes = rows[
-                    valid_ids // rows.shape[1],
-                    valid_ids % rows.shape[1],
-                    CANARY_FIELD_PREV_HASH,
-                ]
-            output[i, :, 1:-1].copy_(hashes.view(lanes, width))
+            gather_fixed_candidate_hashes(
+                labels=band.labels,
+                write_rows=self._workspace.write_rows[i],
+                observations=observed[i],
+                out=output[i],
+                lanes=lanes,
+                width=width,
+            )
         return output
 
     @contextlib.contextmanager
@@ -435,11 +461,30 @@ class CanaryManager:
             maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch
         )
         self._sweep_orchestrator.maybe_run_sweep()
-        self._candidate_width = (
-            int(maybe_inaccurate_forward_batch.spec_info.draft_token_num)
-            if maybe_inaccurate_forward_batch.forward_mode.is_target_verify()
-            else 0
-        )
+        if maybe_inaccurate_forward_batch.forward_mode.is_target_verify():
+            ragged_layout = getattr(
+                maybe_inaccurate_forward_batch.spec_info, "ragged_verify_layout", None
+            )
+            if ragged_layout is not None and ragged_layout.verify_lens is not None:
+                self._candidate_width = 0
+                # Use exact host-known total_verify_tokens when available (zero
+                # host sync); on device-only graph-bucketed layouts, capture is
+                # bounded by positions.shape[0] (graph_num_tokens) with offsets
+                # still selecting strictly the live rows.
+                total_live = getattr(ragged_layout, "total_verify_tokens", None)
+                self._candidate_ragged_tokens = (
+                    int(total_live)
+                    if total_live is not None
+                    else int(maybe_inaccurate_forward_batch.positions.shape[0])
+                )
+            else:
+                self._candidate_width = int(
+                    maybe_inaccurate_forward_batch.spec_info.draft_token_num
+                )
+                self._candidate_ragged_tokens = 0
+        else:
+            self._candidate_width = 0
+            self._candidate_ragged_tokens = 0
         self._outer_step_counter += 1
         self._observe_status(self._delayed_status.step())
         self._status_indices = tuple(single_forward_indices)
@@ -620,8 +665,8 @@ class CanaryManager:
             [*input_ids, first_output_id], dtype=torch.int64, device=device
         )
         positions = torch.arange(num_tokens, dtype=torch.int64, device=device)
-        endpoints = {ep.kernel_kind: ep for ep in self._endpoints}
-        for band in self._bands:
+        for band, band_endpoints in zip(self._bands, self._band_endpoints, strict=True):
+            endpoints = {ep.kernel_kind: ep for ep in band_endpoints}
             start = max(committed_prefix, retained_from.get(band.sub_pool, 0))
             if start >= num_tokens:
                 continue

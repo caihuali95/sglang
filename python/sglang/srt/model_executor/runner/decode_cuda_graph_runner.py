@@ -1010,7 +1010,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             verify_lens_cpu=verify_lens_cpu,
             device=self.device,
             grid=self.capture_num_tokens,
-        )
+        ).with_live_verify_lens()
         self._captured_ragged_layouts[num_tokens] = layout
         return layout
 
@@ -1026,6 +1026,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
         live = ragged_layout
+        if cap_layout.live_verify_lens is not None:
+            live_lens = (
+                live.live_verify_lens
+                if getattr(live, "live_verify_lens", None) is not None
+                else live.verify_lens
+            )
+            live_bs = int(live_lens.shape[0])
+            cap_layout.live_verify_lens[:live_bs].copy_(live_lens)
+            if live_bs < cap_layout.bs:
+                cap_layout.live_verify_lens[live_bs:].zero_()
         if live.bs == cap_layout.bs and live.cap is not None:
             cap_layout.verify_lens.copy_(live.verify_lens)
             cap_layout.qo_indptr_device.copy_(live.qo_indptr_device)

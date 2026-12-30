@@ -537,7 +537,6 @@ class TestInstallGate(CustomTestCase):
                 ),
                 "--enable-multi-layer-eagle needs --disable-radix-cache",
             ),
-            (dict(speculative_algorithm="DFLASH"), "--speculative-algorithm DFLASH"),
             (dict(speculative_algorithm="NGRAM"), "--speculative-algorithm NGRAM"),
             (
                 dict(speculative_algorithm="EAGLE", speculative_eagle_topk=4),
@@ -1156,6 +1155,46 @@ class TestEffectiveDraftPrefillRouteValidation(CustomTestCase):
             self.assertIs(
                 TRTLLMMLABackend.physical_rows(prefill, uncached_batch), sentinel
             )
+
+
+class TestHardeningGates(CustomTestCase):
+    def test_child_backend_dequant_workspace_is_refused(self):
+        """Child attention backends using FlashInfer dequant scratch are refused."""
+        from sglang.srt.kv_canary.gate import _physical_row_refusals
+        from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+        from sglang.srt.layers.attention.flashinfer_backend import (
+            FlashInferAttnBackend,
+        )
+
+        class DequantRoute(AttentionBackend):
+            physical_rows = FlashInferAttnBackend.physical_rows
+            prefill_uses_dequant_workspace = True
+
+        class WrapperBackend(AttentionBackend):
+            def physical_rows(self, batch, *, sub_pool="full"):
+                return None
+
+            def window_capacity_children(self):
+                return (DequantRoute(),)
+
+        reasons = _physical_row_refusals(WrapperBackend(), "attention")
+        self.assertTrue(
+            any(
+                "child 0" in r and "FlashInfer dequant workspace" in r for r in reasons
+            ),
+            reasons,
+        )
+
+    def test_incomplete_or_extra_window_routes_are_refused_at_install(self):
+        pool = _window_pool(full=_mha_pool(), window=_mha_pool())
+        full = (IdSpaceKind.FULL, pool.full_kv_pool, {0: 0})
+        window = (IdSpaceKind.SLIDING_WINDOW, pool.swa_kv_pool, {1: 0})
+        for parts in ([full], [full, window, ("swa_short", _mha_pool(), {2: 0})]):
+            pool.layer_router = KVLayerRouter.from_layer_maps(pool, parts)
+            with self.assertRaisesRegex(ValueError, "SWAKVPool"):
+                refuse_unsupported_at_install(
+                    pool=pool, config=CanaryGateConfig(backends=_MHA_PAIR)
+                )
 
 
 if __name__ == "__main__":

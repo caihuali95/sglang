@@ -72,15 +72,52 @@ class PlanInput:
                 )
         if live is not None:
             ids, pos, loc = ids[:live], pos[:live], loc[:live]
+        req_pool_indices = forward_batch.req_pool_indices
+        bs = int(req_pool_indices.shape[0])
+        capacity = int(workspace.req_pool_indices.shape[0])
+        if bs > capacity:
+            raise RuntimeError(
+                f"kv-canary: per-forward batch size {bs} exceeds static capacity {capacity}; "
+                "raise the buffer size in CanaryLaunchCapacities"
+            )
+        plan_bs = max(1, bs)
         plan = cls(
-            req_pool_indices=workspace.req_pool_indices,
-            prefix_lens=workspace.prefix_lens,
-            extend_seq_lens=workspace.extend_seq_lens,
+            req_pool_indices=workspace.req_pool_indices[:plan_bs],
+            prefix_lens=workspace.prefix_lens[:plan_bs],
+            extend_seq_lens=workspace.extend_seq_lens[:plan_bs],
             input_ids=workspace.saved_inputs[0, : ids.numel()],
             positions=workspace.saved_inputs[1, : pos.numel()],
             out_cache_loc=loc.contiguous(),
             require_exact_writes=live is not None,
         )
+        if (
+            bs >= 1
+            and forward_batch.forward_mode.is_decode()
+            and req_pool_indices.is_cuda
+            and torch.version.hip is None
+            and req_pool_indices.is_contiguous()
+            and ids.is_contiguous()
+            and pos.is_contiguous()
+            and ids.numel() == pos.numel()
+            and req_pool_indices.dtype in (torch.int32, torch.int64)
+            and ids.dtype in (torch.int32, torch.int64)
+            and pos.dtype in (torch.int32, torch.int64)
+        ):
+            from sglang.kernels.ops.kv_canary.write import (
+                launch_canary_snapshot_decode_inputs,
+            )
+
+            launch_canary_snapshot_decode_inputs(
+                req_pool_indices=req_pool_indices,
+                input_ids=ids,
+                positions=pos,
+                out_req_pool_indices=plan.req_pool_indices,
+                out_prefix_lens=plan.prefix_lens,
+                out_extend_seq_lens=plan.extend_seq_lens,
+                out_input_ids=plan.input_ids,
+                out_positions=plan.positions,
+            )
+            return plan
         plan.fill_from_forward_batch(forward_batch=forward_batch)
         plan.input_ids.copy_(ids)
         plan.positions.copy_(pos)
@@ -96,10 +133,12 @@ class PlanInput:
                 "raise the buffer size in CanaryLaunchCapacities"
             )
 
-        self.req_pool_indices.zero_()
-        self.prefix_lens.zero_()
-        self.extend_seq_lens.zero_()
-        self.req_pool_indices[:bs].copy_(req_pool_indices)
+        if bs < capacity:
+            self.req_pool_indices[bs:].zero_()
+            self.prefix_lens[bs:].zero_()
+            self.extend_seq_lens[bs:].zero_()
+        if bs > 0:
+            self.req_pool_indices[:bs].copy_(req_pool_indices)
 
         _extract_prefix_lens_and_extend_seq_lens(
             forward_batch=forward_batch,
@@ -123,21 +162,35 @@ def _extract_prefix_lens_and_extend_seq_lens(
     spec_info = forward_batch.spec_info
     if forward_mode.is_idle():
         # Graph padding can provide many dummy positions for one idle lane.
-        # The caller has already zeroed both lengths.
+        out_prefix_lens.zero_()
+        out_extend_seq_lens.zero_()
         return
     if forward_mode.is_decode():
         # Draft decode can leave seq_lens one step behind. Positions are
         # authoritative. Graphs may pad either the token or request dimension.
         n = min(bs, forward_batch.positions.numel())
-        out_prefix_lens[:n].copy_(forward_batch.positions[:n])
+        if n > 0:
+            out_prefix_lens[:n].copy_(forward_batch.positions[:n])
+        if n < bs:
+            out_prefix_lens[n:].zero_()
         out_extend_seq_lens.fill_(1)
     elif forward_mode.is_target_verify():
         # Evidence: EagleVerifyInputV2Mixin.prepare_for_verify assigns out_cache_loc in
-        # [seq_lens, seq_lens + draft_token_num) without bumping seq_lens. The target-verify
-        # branch in TRTLLMHAAttnBackend.init_forward_metadata uses seq_lens as the prefix and
-        # tokens_per_req as the query length, so mirror that as seq_lens plus draft_token_num.
+        # [seq_lens, seq_lens + draft_token_num) without bumping seq_lens. Compact ragged
+        # verify packs per-lane verify_lens from spec_info.ragged_verify_layout instead
+        # of uniform draft_token_num.
         out_prefix_lens.copy_(forward_batch.seq_lens[:bs].to(torch.int64))
-        out_extend_seq_lens.fill_(int(spec_info.draft_token_num))
+        ragged_layout = getattr(spec_info, "ragged_verify_layout", None)
+        if ragged_layout is None:
+            ragged_layout = getattr(forward_batch, "ragged_verify_layout", None)
+        if ragged_layout is not None and ragged_layout.verify_lens is not None:
+            live_lens = getattr(ragged_layout, "live_verify_lens", None)
+            verify_lens = (
+                live_lens if live_lens is not None else ragged_layout.verify_lens
+            )
+            out_extend_seq_lens.copy_(verify_lens[:bs].to(torch.int64))
+        else:
+            out_extend_seq_lens.fill_(int(spec_info.draft_token_num))
     elif forward_mode.is_draft_extend_v2():
         # Evidence: eagle_worker_common.prepare_for_draft_extend bumps
         # seq_lens by num_draft_tokens. FlashAttentionBackend.init_forward_metadata reads the

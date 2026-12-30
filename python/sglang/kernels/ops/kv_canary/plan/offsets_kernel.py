@@ -49,6 +49,7 @@ def launch_plan_offsets_kernel(
     row_layout: torch.Tensor | None = None,
     first: int = 1,
     limit: int = 1,
+    stores: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     bs = int(req_pool_indices.shape[0])
     write_offsets_len = int(out_write_offsets.shape[0])
@@ -94,6 +95,14 @@ def launch_plan_offsets_kernel(
         raise ValueError("Invalid canary row layout")
     ids = rows.flat() if rows is not None else None
     origin = rows.origin if rows else None
+    # One token per lane fits the existing scan. Keep the independent
+    # tiled copy for packed prefill or padded layouts with more destinations.
+    if stores is not None:
+        if num_tokens == bs:
+            _check_stores(*stores, num_tokens)
+        else:
+            snapshot_stores(*stores, first, limit, num_tokens)
+            stores = None
     _plan_offsets_kernel[(1,)](
         req_pool_indices,
         prefix_lens,
@@ -107,6 +116,8 @@ def launch_plan_offsets_kernel(
         observations,
         row_layout,
         ids,
+        stores[0] if stores else None,
+        stores[1] if stores else None,
         rows.indptr if rows else None,
         origin if isinstance(origin, torch.Tensor) else None,
         rows.lanes if rows else 0,
@@ -248,6 +259,8 @@ def _plan_offsets_kernel(
     observations,
     row_layout,
     ids,
+    stores,
+    write_rows,
     indptr,
     origins,
     lanes,
@@ -276,6 +289,9 @@ def _plan_offsets_kernel(
 ):
     bs_offs = tl.arange(0, BS_BLOCK)  # [BS_BLOCK]
     bs_mask = bs_offs < bs  # [BS_BLOCK] bool
+
+    if stores is not None:
+        _save_rows(stores, write_rows, first, limit, bs_offs, bs_mask)
 
     # All scan inputs use int64.
     rpi = tl.load(
@@ -452,12 +468,16 @@ def _plan_verify_offsets(
 @triton.jit
 def _snapshot_stores(src, dst, first, limit, n, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    slot = tl.load(src + i, i < n, 0).to(tl.int64)
-    tl.store(dst + i, tl.where((slot >= first) & (slot < limit), slot, -2), i < n)
+    _save_rows(src, dst, first, limit, i, i < n)
 
 
-def snapshot_stores(src, dst, first, limit, n):
-    """Keep actual write destinations stable through TAIL, excluding reserved slots."""
+@triton.jit
+def _save_rows(src, dst, first, limit, i, live):
+    slot = tl.load(src + i, live, 0).to(tl.int64)
+    tl.store(dst + i, tl.where((slot >= first) & (slot < limit), slot, -2), live)
+
+
+def _check_stores(src, dst, n):
     if src.device != dst.device or any(
         x.ndim != 1
         or x.numel() < n
@@ -466,5 +486,218 @@ def snapshot_stores(src, dst, first, limit, n):
         for x in (src, dst)
     ):
         raise ValueError("Invalid physical write slice")
+
+
+def snapshot_stores(src, dst, first, limit, n):
+    """Keep actual write destinations stable through TAIL, excluding reserved slots."""
+    _check_stores(src, dst, n)
     if n:
         _snapshot_stores[(triton.cdiv(n, 256),)](src, dst, first, limit, n, BLOCK=256)
+
+
+@triton.jit
+def _gather_fixed_candidate_hashes_kernel(
+    labels_i64_ptr,
+    write_rows_ptr,
+    obs_ptr,
+    out_ptr,
+    lanes,
+    width,
+    num_slots,
+    page_size,
+    page_stride_i64,
+    token_stride_i64,
+    obs_row_stride,
+    PAGED: tl.constexpr,
+    PREV_HASH_FIELD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    out_cols = width + 2
+    total = lanes * out_cols
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < total
+    lane = idx // out_cols
+    col = idx - lane * out_cols
+
+    is_first = col == 0
+    is_last = col == (width + 1)
+    is_mid = (~is_first) & (~is_last)
+
+    obs_base = lane * obs_row_stride
+    obs_first = tl.load(obs_ptr + obs_base, mask=mask & is_first, other=0)
+    obs_last = tl.load(obs_ptr + obs_base + 1, mask=mask & is_last, other=0)
+
+    mid_j = tl.where(is_mid, col - 1, 0)
+    row_id = tl.load(
+        write_rows_ptr + lane * width + mid_j, mask=mask & is_mid, other=0
+    ).to(tl.int64)
+    clamped = tl.minimum(tl.maximum(row_id, 0), num_slots - 1)
+    if PAGED:
+        page = clamped // page_size
+        off = clamped - page * page_size
+        label_off = page * page_stride_i64 + off * token_stride_i64 + PREV_HASH_FIELD
+    else:
+        label_off = clamped * token_stride_i64 + PREV_HASH_FIELD
+    mid_hash = tl.load(labels_i64_ptr + label_off, mask=mask & is_mid, other=0)
+
+    val = tl.where(is_first, obs_first, tl.where(is_last, obs_last, mid_hash))
+    tl.store(out_ptr + idx, val, mask=mask)
+
+
+@triton.jit
+def _gather_ragged_candidate_hashes_kernel(
+    labels_i64_ptr,
+    write_rows_ptr,
+    out_ptr,
+    n,
+    num_slots,
+    page_size,
+    page_stride_i64,
+    token_stride_i64,
+    PAGED: tl.constexpr,
+    PREV_HASH_FIELD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < n
+    row_id = tl.load(write_rows_ptr + idx, mask=mask, other=0).to(tl.int64)
+    clamped = tl.minimum(tl.maximum(row_id, 0), num_slots - 1)
+    if PAGED:
+        page = clamped // page_size
+        off = clamped - page * page_size
+        label_off = page * page_stride_i64 + off * token_stride_i64 + PREV_HASH_FIELD
+    else:
+        label_off = clamped * token_stride_i64 + PREV_HASH_FIELD
+    val = tl.load(labels_i64_ptr + label_off, mask=mask, other=0)
+    tl.store(out_ptr + idx, val, mask=mask)
+
+
+def gather_fixed_candidate_hashes(
+    *,
+    labels: torch.Tensor,
+    write_rows: torch.Tensor,
+    observations: torch.Tensor,
+    out: torch.Tensor,
+    lanes: int,
+    width: int,
+) -> None:
+    """Gather one band's ``[lanes, width + 2]`` speculative candidate table in one launch.
+
+    Column 0 is ``observations[lane, 0]``, columns ``1..width`` are the stored
+    ``prev_hash`` fields at ``write_rows[lane * width + j]``, and column
+    ``width + 1`` is ``observations[lane, 1]``. Supports flat and gapped/strided
+    page layouts with zero intermediate allocations.
+    """
+    from sglang.kernels.ops.kv_canary.consts import CANARY_FIELD_PREV_HASH
+    from sglang.kernels.ops.kv_canary.label_rows import (
+        as_label_rows,
+        needs_page_addressing,
+    )
+
+    if lanes <= 0 or width <= 0:
+        return
+    label_rows = as_label_rows(labels)
+    rows_i64 = label_rows.view(torch.int64)
+    num_pages, page_size = int(rows_i64.shape[0]), int(rows_i64.shape[1])
+    num_slots = num_pages * page_size
+    if not out.is_contiguous() or tuple(out.shape) != (lanes, width + 2):
+        raise ValueError(
+            f"kv-canary: out must be contiguous ({lanes}, {width + 2}), got {tuple(out.shape)}"
+        )
+    if not labels.is_cuda:
+        out[:, 0] = observations[:lanes, 0]
+        out[:, -1] = observations[:lanes, 1]
+        ids = write_rows[: lanes * width].clamp(0, num_slots - 1)
+        if not needs_page_addressing(label_rows):
+            hashes = (
+                rows_i64[:, :, CANARY_FIELD_PREV_HASH].reshape(-1).index_select(0, ids)
+            )
+        else:
+            hashes = rows_i64[ids // page_size, ids % page_size, CANARY_FIELD_PREV_HASH]
+        out[:, 1:-1].copy_(hashes.view(lanes, width))
+        return
+
+    obs_2d = observations[:lanes]
+    if obs_2d.stride(1) != 1:
+        obs_2d = obs_2d.contiguous()
+    wrows = write_rows[: lanes * width]
+    if not wrows.is_contiguous():
+        wrows = wrows.contiguous()
+    paged = needs_page_addressing(label_rows)
+    flat_slot_stride_i64 = (
+        int(rows_i64.stride(0)) if page_size == 1 else int(rows_i64.stride(1))
+    )
+    total = lanes * (width + 2)
+    _gather_fixed_candidate_hashes_kernel[(triton.cdiv(total, 128),)](
+        rows_i64,
+        wrows,
+        obs_2d,
+        out,
+        lanes,
+        width,
+        num_slots,
+        page_size,
+        int(rows_i64.stride(0)),
+        int(rows_i64.stride(1)) if paged else flat_slot_stride_i64,
+        int(obs_2d.stride(0)),
+        PAGED=paged,
+        PREV_HASH_FIELD=CANARY_FIELD_PREV_HASH,
+        BLOCK=128,
+    )
+
+
+def gather_ragged_candidate_hashes(
+    *,
+    labels: torch.Tensor,
+    write_rows: torch.Tensor,
+    out: torch.Tensor,
+    num_tokens: int,
+) -> None:
+    """Gather ``num_tokens`` packed ``prev_hash`` entries for ragged verify in one launch."""
+    from sglang.kernels.ops.kv_canary.consts import CANARY_FIELD_PREV_HASH
+    from sglang.kernels.ops.kv_canary.label_rows import (
+        as_label_rows,
+        needs_page_addressing,
+    )
+
+    if num_tokens <= 0:
+        return
+    label_rows = as_label_rows(labels)
+    rows_i64 = label_rows.view(torch.int64)
+    num_pages, page_size = int(rows_i64.shape[0]), int(rows_i64.shape[1])
+    num_slots = num_pages * page_size
+    if not out.is_contiguous() or int(out.numel()) != num_tokens:
+        raise ValueError(
+            f"kv-canary: out must be contiguous with {num_tokens} entries, got {tuple(out.shape)}"
+        )
+    if not labels.is_cuda:
+        ids = write_rows[:num_tokens].clamp(0, num_slots - 1)
+        if not needs_page_addressing(label_rows):
+            hashes = (
+                rows_i64[:, :, CANARY_FIELD_PREV_HASH].reshape(-1).index_select(0, ids)
+            )
+        else:
+            hashes = rows_i64[ids // page_size, ids % page_size, CANARY_FIELD_PREV_HASH]
+        out.copy_(hashes)
+        return
+
+    wrows = write_rows[:num_tokens]
+    if not wrows.is_contiguous():
+        wrows = wrows.contiguous()
+    paged = needs_page_addressing(label_rows)
+    flat_slot_stride_i64 = (
+        int(rows_i64.stride(0)) if page_size == 1 else int(rows_i64.stride(1))
+    )
+    _gather_ragged_candidate_hashes_kernel[(triton.cdiv(num_tokens, 128),)](
+        rows_i64,
+        wrows,
+        out,
+        num_tokens,
+        num_slots,
+        page_size,
+        int(rows_i64.stride(0)),
+        int(rows_i64.stride(1)) if paged else flat_slot_stride_i64,
+        PAGED=paged,
+        PREV_HASH_FIELD=CANARY_FIELD_PREV_HASH,
+        BLOCK=128,
+    )
