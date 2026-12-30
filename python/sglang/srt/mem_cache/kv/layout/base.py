@@ -1,27 +1,16 @@
-"""The spec every unified sub-pool layout implements, and the row checks layouts share."""
+"""The spec a state or request sub-pool's typed slots implement, and the row
+reads the views share."""
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import ClassVar, List, Mapping, Optional, Sequence, Tuple
+from typing import ClassVar, List, Sequence, Tuple
 
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.kv.decl import KV_PART, DraftPartDecl, MLAGeometry
-from sglang.srt.mem_cache.kv.layout.unit import (
-    REPLICATED,
-    TOKEN_MAJOR,
-    TypeRows,
-    UnitLayout,
-    flat_rows,
-    replicated_token_layout,
-)
-from sglang.srt.mem_cache.layout.fused_draft import check_draft_part
-from sglang.srt.mem_cache.layout.token_major import (
-    DensePart,
-    draft_rows,
-    store_dtype_for,
-)
+from sglang.srt.mem_cache.kv.decl import KV_PART
+from sglang.srt.mem_cache.kv.layout.unit import UnitLayout, flat_rows
+from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
 
 def check_physical_id_bound(*, sub_pool: str, n_rows: int) -> None:
@@ -87,21 +76,13 @@ class SubPoolSpec(ABC):
     name: str
     layer_num: int
     grow_direction: str  # "up" | "down" | "float"
-    # Fused draft part riding in this sub-pool's entries; None = unfused.
-    # Each kind accepts the draft geometry its entry can lay out, after the
-    # host block at `draft_offset_in_entry()`.
-    draft_part: Optional[DraftPartDecl] = None
 
     def __post_init__(self):
         assert self.grow_direction in self._allowed_grow_directions, (
             f"{type(self).__name__}.grow_direction must be one of "
             f"{self._allowed_grow_directions}; got {self.grow_direction!r}"
         )
-        assert self.layer_num > 0 or (
-            self.layer_num == 0 and self.draft_part is not None
-        ), "an empty target band must carry declared draft parts"
-        if self.draft_part is not None:
-            check_draft_part(self.draft_part)
+        assert self.layer_num >= 0, f"layer_num must be >= 0; got {self.layer_num}"
 
     @abstractmethod
     def entry_bytes(self) -> int:
@@ -119,90 +100,6 @@ class SubPoolSpec(ABC):
         bound to what reads them (`KVStoragePlan.unit_layout` binds them);
         ``page_size`` is the plan's unit of this sub-pool."""
         raise NotImplementedError
-
-
-def dense_unit_layout(
-    *,
-    page_size: int,
-    entry_bytes: int,
-    target: Tuple[DensePart, ...],
-    dtypes: Mapping[str, torch.dtype],
-    draft_part: Optional[DraftPartDecl],
-    draft_offset: int,
-    value_width: Optional[int] = None,
-) -> UnitLayout:
-    """A token-major entry's rows: the target's parts (``dtypes`` says what
-    each one holds; ``value_width`` its rows' value prefix, for an MLA
-    latent), then a fused draft's from ``draft_offset``; a draft replicated
-    over DCP ranks has rows of its own, one replica stride apart
-    (`replicated_token_layout`)."""
-    target = tuple(p for p in target if p.layer_num)
-    replicas = 1 if draft_part is None else draft_part.token_replicas
-    draft, draft_stride = (), entry_bytes
-    if replicas > 1:
-        full, one = replicated_token_layout(target, draft_part)
-        target, draft, draft_stride = (
-            full.parts[: len(target)],
-            one.parts,
-            one.entry_bytes,
-        )
-    elif draft_part is not None:
-        draft = draft_rows(draft_part, draft_offset)
-    types = [
-        _type_rows(
-            p,
-            family=p.name,
-            dtype=dtypes[p.name],
-            row_stride=entry_bytes,
-            rows_per_page=page_size,
-            value_width=value_width,
-        )
-        for p in target
-    ] + [
-        _type_rows(
-            p,
-            family=p.name.removeprefix("draft_"),
-            dtype=draft_part.geometry.kv_cache_dtype,
-            row_stride=draft_stride,
-            rows_per_page=page_size * replicas,
-            value_width=(
-                draft_part.geometry.kv_lora_rank
-                if isinstance(draft_part.geometry, MLAGeometry)
-                else None
-            ),
-            owner="draft",
-        )
-        for p in draft
-    ]
-    return UnitLayout(
-        strategy=REPLICATED if replicas > 1 else TOKEN_MAJOR,
-        page_size=page_size,
-        page_bytes=page_size * entry_bytes,
-        types=tuple(types),
-    )
-
-
-def _type_rows(
-    part: DensePart,
-    *,
-    family: str,
-    dtype: torch.dtype,
-    row_stride: int,
-    rows_per_page: int,
-    value_width: Optional[int],
-    owner: str = "target",
-) -> TypeRows:
-    return TypeRows(
-        part=KV_PART,
-        family=family,
-        layer_offsets=tuple(part.layer_offset_bytes(i) for i in range(part.layer_num)),
-        row_stride=row_stride,
-        rows_per_page=rows_per_page,
-        row_shape=tuple(part.row_shape),
-        value_width=value_width,
-        dtype=dtype,
-        owner=owner,
-    )
 
 
 class HostPoolOptions(msgspec.Struct, frozen=True, kw_only=True):

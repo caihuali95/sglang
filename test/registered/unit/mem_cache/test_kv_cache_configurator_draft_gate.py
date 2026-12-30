@@ -46,14 +46,11 @@ from sglang.srt.mem_cache.base_prefix_cache import DecLockRefParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, MLAGeometry, WindowLifetime
-from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
+from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
-from sglang.srt.mem_cache.layout.fused_draft import (
-    FusedDraftPlacement,
-)
-from sglang.srt.mem_cache.layout.token_major import store_dtype_for
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.pure_swa_radix_cache import PureSWARadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -77,10 +74,15 @@ from sglang.test.unified_allocator_fixtures import (
 register_cpu_ci(est_time=35, stage="weekly", runner_config="cpu")
 maybe_stub_sgl_kernel()
 
+from sglang.srt.mem_cache.kv.decl import (
+    MHAGeometry,
+    MLAGeometry,
+)
 from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
     compute_draft_window_reaches,
 )
 from sglang.test.tree_slots import tree_slots_of
+from sglang.test.unified_allocator_fixtures import token_sub_pool
 
 # The window these pools' `swa` sub-pool holds; it names no sub-pool here.
 _SWA_WINDOW = 128
@@ -162,46 +164,36 @@ class TestDraftBindingDispatch(CustomTestCase):
         kv_dtype=torch.bfloat16,
         window_draft=False,
     ):
-        store_dtype = store_dtype_for(kv_dtype)
-        # A window draft's part rides in the swa sub-pool instead.
+        region = (
+            MHAGeometry(head_num=1, head_dim=16, v_head_dim=16, kv_cache_dtype=kv_dtype)
+            if with_draft_part
+            else None
+        )
+        # A window draft's rows ride in the swa sub-pool instead.
         host = "swa" if window_draft else "full"
         placement = (
             FusedDraftPlacement.from_counts(
                 counts={host: [1]},
-                geometries={
-                    host: MHAGeometry(
-                        head_num=1, head_dim=16, v_head_dim=16, kv_cache_dtype=kv_dtype
-                    )
-                },
+                geometries={host: region},
                 # These pools name their window sub-pool `swa`.
                 lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
             )
-            if with_draft_part
+            if region is not None
             else None
         )
-        part = None if placement is None else placement.parts[host]
-        full_spec = MHASubPoolSpec(
-            name="full",
-            layer_num=2,
-            head_num=2,
-            head_dim=8,
-            store_dtype=store_dtype,
-            grow_direction="down",
-            draft_part=part if host == "full" else None,
+        geometry = MHAGeometry(
+            head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=kv_dtype
         )
-        swa_spec = MHASubPoolSpec(
-            name="swa",
-            layer_num=1,
-            head_num=2,
-            head_dim=8,
-            store_dtype=store_dtype,
-            grow_direction="up",
-            draft_part=part if host == "swa" else None,
+        full = token_sub_pool(
+            "full", "down", geometry=geometry, layer_num=2, fused_draft=placement
         )
-        total = n_full * full_spec.entry_bytes() + n_swa * swa_spec.entry_bytes()
+        swa = token_sub_pool(
+            "swa", "up", geometry=geometry, layer_num=1, fused_draft=placement
+        )
+        total = n_full * full.layout.entry_bytes + n_swa * swa.layout.entry_bytes
         pool = arena_of(
+            [full, swa],
             total_bytes=total,
-            sub_pool_specs=[full_spec, swa_spec],
             device="cpu",
             enable_memory_saver=False,
             page_size=_PS,
@@ -371,11 +363,11 @@ class TestDraftBindingDispatch(CustomTestCase):
     def test_a_draft_kv_dtype_unlike_its_latent_part_refuses_to_bind(self):
         """A latent part is checked like a dense one: binding compares the
         draft's resolved KV dtype with the dtype the part declares."""
-        latent = MLAGeometry(
+        region = MLAGeometry(
             kv_lora_rank=16, qk_rope_head_dim=8, kv_cache_dtype=torch.float8_e4m3fn
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"full": [1]}, geometries={"full": latent}
+            counts={"full": [1]}, geometries={"full": region}
         )
         alloc = SimpleNamespace(plan=SimpleNamespace(fused_draft=placement))
         cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)

@@ -1,4 +1,4 @@
-"""Draft-model parts nested inside unified sub-pools' slot entries.
+"""Draft-model parts placed inside unified sub-pools' slot entries.
 
 The nesting, outermost first:
 
@@ -9,19 +9,22 @@ The nesting, outermost first:
             every slot, after the host's own parts, so ONE slot id per token
             covers target and draft: one allocation, one free, one whole-page
             relocation carry both.
-  part      the draft's layers of one lifetime inside one host's entries
-            (`DraftPartDecl`). A part is not a `SubPoolSpec`: no grow
-            direction, no frontier logic, only geometry and lanes.
+  part      the draft's layers in one host's entries (`DraftPartDecl`): their
+            geometry, lifetime and token replicas, and each runner's draft
+            layer ids there, in lane order. A part is not a `SubPoolSpec`: no
+            grow direction, no frontier logic, only geometry.
   lane      one position in the part's layer dimension -- one draft layer of
             one runner, present in every slot.
-  range     the contiguous lanes one runner owns in one host.
+  range     the contiguous lanes one runner owns in one host. The rows a
+            runner writes there are the part over its range, owned by that
+            runner (`FusedDraftPlacement.runner_parts`).
 
 A lane is not a layer. Runners are the draft's execution copies: a
 replicated head gives EVERY runner all the draft's layers, on lanes of its own
 so runners do not clobber each other's KV (3 runners x 2 layers = 6 lanes),
 while a per-depth head (one block per predicted position) gives each runner
 ONE depth (8 layers across 2 runners = 2 lanes). The runners' ranges tile
-each part in runner order, with no gap and no overlap.
+each part's lanes in runner order, with no gap and no overlap.
 
 A draft LAYER kind (`LAYER_*`) is what the draft checkpoint has; a HOST is
 the sub-pool whose entries carry its lanes. `place_fused_draft` declares each layer kind as a draft part
@@ -31,7 +34,6 @@ owns a separately priced band. The draft worker binds each part by its
 geometry.
 """
 
-import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import msgspec
@@ -43,6 +45,7 @@ from sglang.srt.mem_cache.kv.decl import (
     KVLifetime,
     MHAGeometry,
     MLAGeometry,
+    PartDecl,
     StateGeometry,
     StateLifetime,
     WindowLifetime,
@@ -50,7 +53,8 @@ from sglang.srt.mem_cache.kv.decl import (
     sub_pool_name,
     window_sub_pool_name,
 )
-from sglang.srt.mem_cache.layout.token_major import draft_rows_bytes, store_dtype_for
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
+from sglang.srt.mem_cache.layout.token_major import align_part_offset, store_dtype_for
 
 LAYER_FULL = "full"
 LAYER_WINDOW = "window"
@@ -76,31 +80,11 @@ class DraftKVGeometry(msgspec.Struct, frozen=True, kw_only=True):
     v_head_dim: int
 
 
-class DraftStateGeometry(msgspec.Struct, frozen=True, kw_only=True):
-    """Per-GPU shapes of one recurrent-state layer of the draft: one conv
-    tensor per stream plus the temporal state, as `MambaPool.State` lays them
-    out. Every stream is carried, even ones a depth never touches, because
-    the backend indexes ``conv[stream]`` by absolute stream number."""
-
-    conv_state_shapes: Tuple[Tuple[int, ...], ...]
-    conv_dtype: torch.dtype
-    temporal_state_shape: Tuple[int, ...]
-    temporal_dtype: torch.dtype
-
-    def conv_row_bytes(self, idx: int) -> int:
-        return math.prod(self.conv_state_shapes[idx]) * self.conv_dtype.itemsize
-
-    def temporal_row_bytes(self) -> int:
-        return math.prod(self.temporal_state_shape) * self.temporal_dtype.itemsize
-
-    def layer_bytes(self) -> int:
-        conv = sum(self.conv_row_bytes(i) for i in range(len(self.conv_state_shapes)))
-        return conv + self.temporal_row_bytes()
-
-
 class DraftLayerSet(msgspec.Struct, frozen=True, kw_only=True):
     """The draft's layers of one kind: layer ids for a replicated head, depth
-    ids for a per-depth head, with the per-GPU geometry they share."""
+    ids for a per-depth head, with the per-GPU geometry they share: K/V rows
+    (`DraftKVGeometry`) or latent rows (`DraftMLAGeometry`), whose dtype the
+    placement decides, or recurrent state (`StateGeometry`)."""
 
     layer_ids: Tuple[int, ...]
     geometry: Any
@@ -203,43 +187,43 @@ def _geometry_for(
             v_head_dim=geometry.v_head_dim,
             kv_cache_dtype=kv_cache_dtype,
         )
-    assert isinstance(geometry, DraftStateGeometry), geometry
-    return StateGeometry(
-        conv_state_shapes=geometry.conv_state_shapes,
-        conv_dtype=geometry.conv_dtype,
-        temporal_state_shape=geometry.temporal_state_shape,
-        temporal_dtype=geometry.temporal_dtype,
-    )
+    assert isinstance(geometry, StateGeometry), geometry
+    return geometry
 
 
 def describe_draft_parts(
     host: str, part: DraftPartDecl, lanes: Sequence[Tuple[int, ...]]
 ) -> str:
     """The boot-log line for the draft part ``host`` stores and each runner's
-    lanes in it."""
+    lanes in it. Its bytes are the part's: per token, each lane's rows, each
+    padded to the row grid; per slot, the state block."""
     geometry = part.geometry
     if isinstance(geometry, StateGeometry):
         from sglang.srt.mem_cache.kv.layout.state import draft_state_entry_layout
 
+        streams = len(geometry.conv_state_shapes)
+        temporal = tuple(geometry.temporal_state_shape)
         return (
             f"fused draft state in {host!r}: {part.lane_num} lane(s) x "
-            f"{len(geometry.conv_state_shapes)} conv stream(s) @ "
-            f"{geometry.conv_dtype} + temporal "
-            f"{tuple(geometry.temporal_state_shape)} @ {geometry.temporal_dtype} "
+            f"{streams} conv stream(s) @ {geometry.conv_dtype} + "
+            f"temporal {temporal} @ {geometry.temporal_dtype} "
             f"= {draft_state_entry_layout(part).entry_bytes} B/slot; "
             f"runner lanes {list(lanes)}"
         )
+    token_bytes = part.lane_num * sum(
+        align_part_offset(family.row_bytes) for family in geometry.families()
+    )
     replicas = (
         f" x {part.token_replicas} token replicas" if part.token_replicas > 1 else ""
     )
-    kv_dtype = geometry.kv_cache_dtype
     if isinstance(geometry, MLAGeometry):
         return (
             f"fused draft latent region in {host!r}: {part.lane_num} lanes "
             f"of {geometry.kv_lora_rank}+{geometry.qk_rope_head_dim} elements "
-            f"@ {kv_dtype}{replicas}; {draft_rows_bytes(part)} "
+            f"@ {geometry.kv_cache_dtype}{replicas}; {token_bytes} "
             f"B/token; runner lanes {list(lanes)}"
         )
+    kv_dtype = geometry.kv_cache_dtype
     store_dtype = store_dtype_for(kv_dtype)
     stored = (
         kv_dtype if kv_dtype == store_dtype else f"{kv_dtype} (stored as {store_dtype})"
@@ -248,7 +232,7 @@ def describe_draft_parts(
         f"fused draft region in {host!r}: {part.lane_num} lane(s) x "
         f"{geometry.head_num} kv head(s) x {geometry.head_dim}/"
         f"{geometry.v_head_dim} k/v head_dim @ {stored}{replicas} "
-        f"= {draft_rows_bytes(part)} B/token; runner lanes {list(lanes)}"
+        f"= {token_bytes} B/token; runner lanes {list(lanes)}"
     )
 
 
@@ -260,33 +244,45 @@ _CANONICAL_HOSTS = (
 )
 
 
-def check_draft_part(part: DraftPartDecl) -> None:
-    """Assert that ``part`` is one a host entry can carry after its own block:
-    plain K/V rows, plain token-major latent rows, or conv and temporal state."""
+def _part_refusal(part: DraftPartDecl) -> Optional[str]:
+    """Why no host's entries can hold ``part``, or None. A part has lanes and
+    a positive replica count. K/V and latent rows ride in a token sub-pool:
+    K/V rows without block scales, latent rows plain with a RoPE tail. A
+    state block rides in a state sub-pool, unreplicated, and holds one
+    token's conv streams and temporal state, nothing else."""
+    if part.lane_num == 0:
+        return "a draft part has at least one lane"
+    if part.token_replicas < 1:
+        return f"token replicas are positive; got {part.token_replicas}"
     geometry = part.geometry
-    assert part.lane_num > 0, f"{part.name}: a draft part needs at least one lane"
-    assert part.token_replicas >= 1, f"{part.name}: token_replicas must be positive"
-    if isinstance(geometry, MHAGeometry):
-        assert not geometry.is_mxfp8, f"{part.name}: a draft part stores no scales"
-        assert min(geometry.head_num, geometry.head_dim, geometry.v_head_dim) > 0, (
-            f"{part.name}: head counts and dims must be positive; got {geometry}"
+    if isinstance(geometry, StateGeometry):
+        if not isinstance(part.lifetime, StateLifetime):
+            return f"a draft's state rides in a state sub-pool; got {part.lifetime}"
+        if part.token_replicas != 1:
+            return "a draft's state is not token-replicated"
+        bare = StateGeometry(
+            conv_state_shapes=geometry.conv_state_shapes,
+            conv_dtype=geometry.conv_dtype,
+            temporal_state_shape=geometry.temporal_state_shape,
+            temporal_dtype=geometry.temporal_dtype,
         )
-        return
-    if isinstance(geometry, MLAGeometry):
-        assert geometry.row_format is None and not geometry.layer_major, (
-            f"{part.name}: a draft part stores plain token-major latent rows"
+        if not geometry.conv_state_shapes or geometry != bare:
+            return "a draft's state block is its conv streams and temporal state"
+        return None
+    if not isinstance(geometry, (MHAGeometry, MLAGeometry)):
+        return f"a fused draft keeps no {type(geometry).__name__} rows"
+    if not isinstance(part.lifetime, (FullLifetime, WindowLifetime)):
+        return (
+            "a draft's K/V or latent rows ride in a token sub-pool; "
+            f"got {part.lifetime}"
         )
-        assert geometry.kv_lora_rank > 0 and geometry.qk_rope_head_dim > 0
-        return
-    assert isinstance(geometry, StateGeometry), geometry
-    assert part.token_replicas == 1, f"{part.name}: state is not token-replicated"
-    assert len(geometry.conv_state_shapes) > 0, "conv_state_shapes must be non-empty"
-    assert geometry == StateGeometry(
-        conv_state_shapes=geometry.conv_state_shapes,
-        conv_dtype=geometry.conv_dtype,
-        temporal_state_shape=geometry.temporal_state_shape,
-        temporal_dtype=geometry.temporal_dtype,
-    ), f"{part.name}: a draft state part carries only conv and temporal state"
+    if isinstance(geometry, MHAGeometry) and geometry.is_mxfp8:
+        return "a draft's K/V rows store no block scales"
+    if isinstance(geometry, MLAGeometry) and (
+        geometry.row_format is not None or geometry.qk_rope_head_dim <= 0
+    ):
+        return "a draft's latent rows are plain token-major rows with a RoPE tail"
+    return None
 
 
 def _named_lifetime(name: str) -> Optional[KVLifetime]:
@@ -302,7 +298,7 @@ def _named_lifetime(name: str) -> Optional[KVLifetime]:
 
 
 class RunnerLanes(msgspec.Struct, frozen=True, kw_only=True):
-    """One draft runner's lanes inside each host part: host -> (start, count)."""
+    """One draft runner's lanes inside each host's part: host -> (start, count)."""
 
     ranges: Dict[str, Tuple[int, int]] = {}
 
@@ -314,9 +310,10 @@ class RunnerLanes(msgspec.Struct, frozen=True, kw_only=True):
 class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
     """Where every draft runner's layers live inside the host sub-pools.
 
-    One draft part per host sub-pool that carries draft lanes plus each
-    runner's lane range into it. Built once on the target, stored on its KV storage
-    plan, and read back by each draft runner, so the two sides
+    One declared part per host sub-pool that carries draft lanes, plus each
+    runner's lane range into it; the rows a runner writes there are the part
+    over its range (`runner_parts`). Built once on the target, stored on its
+    KV storage plan, and read back by each draft runner, so the two sides
     cannot disagree on a lane.
     """
 
@@ -328,8 +325,6 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self):
         assert len(self.runners) > 0, "a placement needs at least one draft runner"
-        for part in self.parts.values():
-            check_draft_part(part)
         hosts = set(self.parts).union(*(r.ranges for r in self.runners))
         for host in sorted(hosts):
             part = self.parts.get(host)
@@ -337,6 +332,16 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
             if part is None:
                 assert not lanes, f"host {host!r} has draft lanes but no part"
                 continue
+            refusal = _part_refusal(part)
+            assert refusal is None, f"host {host!r}: {refusal}"
+            assert len(part.runner_layers) == len(self.runners) and all(
+                len(r.range_for(host)) == len(layers)
+                for r, layers in zip(self.runners, part.runner_layers)
+            ), (
+                f"host {host!r}: runner lane ranges "
+                f"{[r.ranges.get(host) for r in self.runners]} must hold each "
+                f"runner's layers {list(part.runner_layers)}"
+            )
             assert lanes == list(range(part.lane_num)), (
                 f"host {host!r}: runner lane ranges {lanes} must tile "
                 f"range({part.lane_num}) in runner order"
@@ -360,6 +365,28 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
 
     def lanes_for(self, runner: int, host: str) -> range:
         return self.runners[runner].range_for(host)
+
+    def runner_parts(self, host: str) -> Tuple[PartDecl, ...]:
+        """The rows each runner with lanes in ``host`` writes there, in runner
+        order: the host's part over the runner's lanes, owned by the runner
+        (`draft_owner`) and named by its geometry (``kv`` or ``state``), so a
+        unit layout keys a runner's rows by owner, part and family alike in
+        every host. The host part's own name names no rows."""
+        part = self.parts.get(host)
+        if part is None:
+            return ()
+        return tuple(
+            PartDecl(
+                name=part.geometry.part_name,
+                lifetime=part.lifetime,
+                geometry=part.geometry,
+                layer_ids=tuple(lanes),
+                owner=draft_owner(runner),
+                token_replicas=part.token_replicas,
+            )
+            for runner in range(len(self.runners))
+            if (lanes := self.lanes_for(runner, host))
+        )
 
     @classmethod
     def from_parts(cls, parts: Mapping[str, DraftPartDecl]) -> "FusedDraftPlacement":
@@ -395,11 +422,12 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
         """A placement from each host's draft geometry and the runners' layer
         counts.
 
-        Each host declares a draft part with consecutive layer ids per runner.
-        A host's lifetime comes from ``lifetimes``, else from its canonical
-        sub-pool name; its token replicas from ``token_replicas``, else 1."""
+        Each host declares the draft part of its geometry, with consecutive
+        layer ids per runner. A host's lifetime comes from ``lifetimes``, else
+        from its canonical sub-pool name; its token replicas from
+        ``token_replicas``, else one."""
         lifetimes = {} if lifetimes is None else dict(lifetimes)
-        token_replicas = {} if token_replicas is None else dict(token_replicas)
+        replicas = {} if token_replicas is None else dict(token_replicas)
         parts = {}
         for host, per_runner in counts.items():
             assert host in geometries, f"host {host!r} has layer counts but no geometry"
@@ -412,7 +440,7 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
                 lifetime=lifetime,
                 geometry=geometries[host],
                 runner_layers=tuple(tuple(range(count)) for count in per_runner),
-                token_replicas=token_replicas.get(host, 1),
+                token_replicas=replicas.get(host, 1),
             )
         return cls.from_parts(parts)
 
@@ -515,9 +543,11 @@ def draft_kv_profile(
     state_ids = draft_state_layer_ids(mc, num_depths=num_depths)
     if state_ids:
         cp = mambaish_config(mc).mamba2_cache_params
+        # Every stream is carried, even ones a depth never touches, because
+        # the backend indexes ``conv[stream]`` by absolute stream number.
         kinds[LAYER_STATE] = DraftLayerSet(
             layer_ids=state_ids,
-            geometry=DraftStateGeometry(
+            geometry=StateGeometry(
                 conv_state_shapes=tuple(
                     tuple(int(x) for x in s) for s in cp.shape.conv
                 ),

@@ -44,12 +44,10 @@ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import TokenSpan
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
-from sglang.srt.mem_cache.kv.decl import MHAGeometry
-from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import KV_PART, MHAGeometry
+from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.layout.unit import draft_owner
-from sglang.srt.mem_cache.layout.fused_draft import (
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
@@ -60,8 +58,8 @@ from sglang.test.unified_allocator_fixtures import (
     FakeKVCache,
     FakeUnifiedSWAKVPool,
     arena_of,
-    draft_part,
     stand_in_views,
+    token_sub_pool,
 )
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -101,36 +99,30 @@ class TestIterationIds(CustomTestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
-        full_spec = MHASubPoolSpec(
-            name="full",
-            layer_num=2,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.bfloat16,
-            grow_direction="down",
-            draft_part=draft_part(
-                MHAGeometry(
+        geometry = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.bfloat16
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]},
+            geometries={
+                "full": MHAGeometry(
                     head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
                 )
-            ),
+            },
         )
-        swa_spec = MHASubPoolSpec(
-            name="swa",
-            layer_num=1,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.bfloat16,
-            grow_direction="up",
+        full = token_sub_pool(
+            "full", "down", geometry=geometry, layer_num=2, fused_draft=placement
         )
+        swa = token_sub_pool("swa", "up", geometry=geometry, layer_num=1)
         n_full, n_swa = 32, 16
         pool = arena_of(
-            total_bytes=n_full * full_spec.entry_bytes()
-            + n_swa * swa_spec.entry_bytes(),
-            sub_pool_specs=[full_spec, swa_spec],
+            [full, swa],
+            total_bytes=n_full * full.layout.entry_bytes
+            + n_swa * swa.layout.entry_bytes,
             device=_DEV,
             enable_memory_saver=False,
             page_size=_PS,
-            fused_draft=FusedDraftPlacement.from_parts({"full": full_spec.draft_part}),
+            fused_draft=placement,
         )
         kvcache = FakeUnifiedSWAKVPool(pool)
         self.allocator = ChainAllocator(
@@ -147,9 +139,9 @@ class TestIterationIds(CustomTestCase):
         )
         draft_pool = DraftMHAView(
             arena=pool,
-            host_spec=pool.spec("full"),
+            sub_pool="full",
             layout=pool.unit_layout("full"),
-            owner=draft_owner(0),
+            part=pool.sub_pool("full").part(KV_PART, owner=draft_owner(0)),
             layer_lanes={0: 0},
         )
         # Every runner of one server shares the target's req_to_token.

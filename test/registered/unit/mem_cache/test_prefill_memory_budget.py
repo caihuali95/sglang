@@ -37,7 +37,9 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     PrefillWrite,
     WindowRetirement,
 )
-from sglang.srt.mem_cache.kv.decl import WindowLifetime
+from sglang.srt.mem_cache.kv.decl import (
+    WindowLifetime,
+)
 from sglang.srt.mem_cache.prefill_budget import (
     ChainPrefillBudget,
     DecodeProjection,
@@ -144,9 +146,7 @@ def _multi_window_state_allocator(
     from sglang.srt.mem_cache.kv.plan import plan_kv_storage
     from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
     from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
-    from sglang.srt.mem_cache.layout.fused_draft import (
-        FusedDraftPlacement,
-    )
+    from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 
     setup_allocator_context()
     placement = FusedDraftPlacement.from_counts(

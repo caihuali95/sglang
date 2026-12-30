@@ -62,9 +62,7 @@ from sglang.srt.mem_cache.kv.decl import (
 from sglang.srt.mem_cache.kv.layout.page import PageEnvelopeHostLayout
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
-from sglang.srt.mem_cache.layout.fused_draft import (
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     MLATokenToKVPool,
@@ -89,6 +87,7 @@ def _build(
     fused_draft=None,
     state_layers=(),
     full_tokens=128,
+    layer_major=(),
     speculative_num_draft_tokens=None,
 ):
     setup_allocator_context()
@@ -96,6 +95,7 @@ def _build(
         decls,
         page_size=4,
         fused_draft=fused_draft,
+        layer_major=set(layer_major),
         speculative_num_draft_tokens=speculative_num_draft_tokens,
     )
     sized = size_plan(
@@ -121,6 +121,9 @@ def _build(
         state_cache_params=SimpleNamespace(layers=state_layers)
         if state_layers
         else None,
+        # Its layer-major pages hold 32 B rows of 8 latent and 8 RoPE values,
+        # which no writer encodes.
+        layout_only=True,
         speculative_num_draft_tokens=speculative_num_draft_tokens,
     )
     return build_kv_storage(plan, sized, ctx)
@@ -148,7 +151,6 @@ def _layer_major_storage():
             qk_rope_head_dim=8,
             kv_cache_dtype=torch.float8_e4m3fn,
             row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=32),
-            layer_major=True,
         ),
         full_layer_parts=(
             FullLayerParts(
@@ -163,7 +165,7 @@ def _layer_major_storage():
             temporal_dtype=torch.float32,
         ),
     )
-    return _build(decls, state_layers=(1,))
+    return _build(decls, state_layers=(1,), layer_major=("full",))
 
 
 def _speculative_state_storage(draft_tokens):

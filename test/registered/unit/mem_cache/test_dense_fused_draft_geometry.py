@@ -11,6 +11,7 @@ slot, and a host page move carries the draft bytes with it.
     python -m pytest test/registered/unit/mem_cache/test_dense_fused_draft_geometry.py -v
 """
 
+import math
 import unittest
 from contextlib import nullcontext
 from itertools import product
@@ -20,18 +21,23 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.mem_cache import memory_pool as mem_pool
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, StateGeometry, WindowLifetime
-from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec, MHAView
-from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import (
+    KV_PART,
+    DraftPartDecl,
+    MHAGeometry,
+    MLAGeometry,
+    StateGeometry,
+    StateLifetime,
+    WindowLifetime,
+)
+from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAView
 from sglang.srt.mem_cache.kv.layout.state import (
     DraftStateView,
     MambaSubPoolSpec,
     StateView,
 )
 from sglang.srt.mem_cache.kv.layout.unit import draft_owner
-from sglang.srt.mem_cache.layout.fused_draft import (
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.unified_draft_pool import (
     routed_draft_pool,
@@ -43,8 +49,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
     arena_of,
-    draft_part,
     plan_stand_in,
+    token_sub_pool,
 )
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -56,36 +62,57 @@ _DTYPE = torch.bfloat16
 _SWA_WINDOW = 128
 
 
-def _host_spec(draft=None, layer_num=2, head_num=2, head_dim=4):
-    return MHASubPoolSpec(
-        name="full",
-        layer_num=layer_num,
-        head_num=head_num,
-        head_dim=head_dim,
-        store_dtype=_DTYPE,
-        grow_direction="down",
-        draft_part=draft,
+def _mha(head_num=2, head_dim=4, dtype=_DTYPE):
+    return MHAGeometry(
+        head_num=head_num, head_dim=head_dim, v_head_dim=head_dim, kv_cache_dtype=dtype
     )
 
 
-def _draft():
+def _host(fused_draft=None, layer_num=2, head_num=2, head_dim=4):
+    return token_sub_pool(
+        "full",
+        "down",
+        geometry=_mha(head_num, head_dim),
+        layer_num=layer_num,
+        fused_draft=fused_draft,
+    )
+
+
+def _swa(fused_draft=None, dtype=_DTYPE):
+    return token_sub_pool(
+        "swa", "up", geometry=_mha(dtype=dtype), layer_num=1, fused_draft=fused_draft
+    )
+
+
+def _row_span(rows, layer):
+    """Where a row of ``rows``' ``layer``-th offset starts in its entry, and
+    where it ends."""
+    start = rows.layer_offsets[layer]
+    return start, start + math.prod(rows.row_shape) * rows.dtype.itemsize
+
+
+def _draft_start(layout) -> int:
+    """The byte of an entry the fused draft's rows start at."""
+    return min(rows.layer_offsets[0] for rows in layout.types if rows.owner != "target")
+
+
+def _draft_rows():
     # Deliberately a different row width from the host's (16 B): K rows of
     # 48 B, V rows of 16 B -- asymmetric draft rows are ordinary parts.
-    return draft_part(
-        MHAGeometry(head_num=1, head_dim=24, v_head_dim=8, kv_cache_dtype=_DTYPE)
-    )
+    return MHAGeometry(head_num=1, head_dim=24, v_head_dim=8, kv_cache_dtype=_DTYPE)
 
 
-def _state_draft(lane_num=1):
-    return draft_part(
-        StateGeometry(
+def _state_placement(lanes=1, state=None):
+    """A draft's state block of ``lanes`` lanes in the ``mamba`` host."""
+    if state is None:
+        state = StateGeometry(
             conv_state_shapes=((2, 4), (2, 4)),
             conv_dtype=torch.float32,
             temporal_state_shape=(2,),
             temporal_dtype=torch.float32,
-        ),
-        lanes=lane_num,
-        host="mamba",
+        )
+    return FusedDraftPlacement.from_counts(
+        counts={"mamba": [lanes]}, geometries={"mamba": state}
     )
 
 
@@ -98,34 +125,13 @@ def _mamba_spec(draft=None, layer_num=2):
         temporal_state_shape=(2,),
         temporal_dtype=torch.float32,
         grow_direction="up",
-        draft_part=draft,
+        draft=draft,
     )
 
 
-def _placement(part):
-    return FusedDraftPlacement.from_parts({"full": part})
-
-
-def _swa_spec(dtype, *, head_dim=4, **options):
-    return MHASubPoolSpec(
-        name="swa",
-        layer_num=1,
-        head_num=2,
-        head_dim=head_dim,
-        store_dtype=dtype,
-        grow_direction="up",
-        **options,
-    )
-
-
-def _fused_arena(total, specs, page_size, placement):
-    return arena_of(
-        total_bytes=total,
-        sub_pool_specs=specs,
-        device=_DEV,
-        enable_memory_saver=False,
-        page_size=page_size,
-        fused_draft=placement,
+def _placement(rows, num_runners=1):
+    return FusedDraftPlacement.from_counts(
+        counts={"full": [1] * num_runners}, geometries={"full": rows}
     )
 
 
@@ -137,36 +143,42 @@ class TestFusedRegionConfinement(unittest.TestCase):
     PAGES = 3
 
     def _build(self):
-        spec = _host_spec(_draft())
-        swa = _swa_spec(_DTYPE)
-        total = 8 * self.PS * spec.entry_bytes() + 8 * self.PS * swa.entry_bytes()
-        pool = _fused_arena(total, [spec, swa], self.PS, _placement(spec.draft_part))
+        placement = _placement(_draft_rows())
+        full, swa = _host(placement), _swa()
+        total = 8 * self.PS * (full.layout.entry_bytes + swa.layout.entry_bytes)
+        pool = arena_of(
+            [full, swa],
+            total_bytes=total,
+            device=_DEV,
+            enable_memory_saver=False,
+            page_size=self.PS,
+            fused_draft=placement,
+        )
         hk, hv = (pool.view_rows("full", family) for family in ("k", "v"))
         dk, dv = (
             pool.view_rows("full", family, draft_owner(0)) for family in ("k", "v")
         )
-        return spec, pool, (hk, hv), (dk, dv)
+        return pool, (hk, hv), (dk, dv)
 
     def test_host_and_draft_writes_confine_to_their_parts(self):
-        spec, pool, (hk, hv), (dk, dv) = self._build()
-        layout = spec.layout()
+        pool, (hk, hv), (dk, dv) = self._build()
+        layout = pool.unit_layout("full")
         raw = pool.raw
-        entry = spec.entry_bytes()
+        entry = layout.entry_bytes
         families = (
-            ("k", hk),
-            ("v", hv),
-            ("draft_k", dk),
-            ("draft_v", dv),
+            ("target", "k", hk),
+            ("target", "v", hv),
+            (draft_owner(0), "k", dk),
+            (draft_owner(0), "v", dv),
         )
         for t in range(self.PAGES * self.PS):
-            for name, views in families:
-                part = layout.part(name)
+            for owner, name, views in families:
+                rows = layout.rows(part=KV_PART, family=name, owner=owner)
                 for layer, view in enumerate(views):
                     raw.zero_()
                     view[t] = 1.0
                     nz = raw.nonzero().flatten()
-                    lo = t * entry + part.layer_offset_bytes(layer)
-                    hi = lo + part.row_bytes()
+                    lo, hi = (t * entry + b for b in _row_span(rows, layer))
                     self.assertEqual(int(nz.min()), lo, f"{name}[{layer}] t={t}")
                     self.assertEqual(int(nz.max()), hi - 1, f"{name}[{layer}] t={t}")
                     # ... and inside the slot's page envelope.
@@ -177,25 +189,23 @@ class TestFusedRegionConfinement(unittest.TestCase):
 
 class TestDraftPartAlignment(unittest.TestCase):
     def test_mixed_dtype_state_parts_are_aligned_and_move_with_the_entry(self):
-        part = draft_part(
-            StateGeometry(
+        placement = _state_placement(
+            lanes=3,
+            state=StateGeometry(
                 conv_state_shapes=((1, 3), (1, 1)),
                 conv_dtype=torch.bfloat16,
                 temporal_state_shape=(3,),
                 temporal_dtype=torch.float32,
             ),
-            lanes=3,
-            host="mamba",
         )
-        state = _mamba_spec(part)
-        full = _host_spec()
+        state = _mamba_spec(placement.parts["mamba"])
         arena = arena_of(
+            [state, _host()],
             total_bytes=16384,
-            sub_pool_specs=[state, full],
             device="cpu",
             enable_memory_saver=False,
             page_size=1,
-            fused_draft=FusedDraftPlacement.from_parts({"mamba": part}),
+            fused_draft=placement,
         )
         arena.raw.zero_()
         conv, temporal = state.draft_views(arena)
@@ -215,17 +225,26 @@ class TestDraftMHAView(unittest.TestCase):
     PAGES = 8
 
     def _pool(self):
-        spec = _host_spec(_draft())
-        swa = _swa_spec(torch.bfloat16)
-        total = self.PAGES * self.PS * (spec.entry_bytes() + swa.entry_bytes())
-        return _fused_arena(total, [spec, swa], self.PS, _placement(spec.draft_part))
+        placement = _placement(_draft_rows())
+        full, swa = _host(placement), _swa()
+        total = (
+            self.PAGES * self.PS * (full.layout.entry_bytes + swa.layout.entry_bytes)
+        )
+        return arena_of(
+            [full, swa],
+            total_bytes=total,
+            device=_DEV,
+            enable_memory_saver=False,
+            page_size=self.PS,
+            fused_draft=placement,
+        )
 
     def _draft_pool(self, pool):
         return DraftMHAView(
             arena=pool,
-            host_spec=pool.spec("full"),
+            sub_pool="full",
             layout=pool.unit_layout("full"),
-            owner=draft_owner(0),
+            part=pool.sub_pool("full").part(KV_PART, owner=draft_owner(0)),
             layer_lanes={0: 0},
         )
 
@@ -237,9 +256,10 @@ class TestDraftMHAView(unittest.TestCase):
         dp = self._draft_pool(pool)
         host = MHAView(
             arena=pool,
-            spec=pool.spec("full"),
+            sub_pool="full",
             layout=pool.unit_layout("full"),
-            model_layer_ids=tuple(range(pool.spec("full").layer_num)),
+            geometry=_mha(),
+            model_layer_ids=(0, 1),
         )
         src_page, dst_page = 3, 5
         src_t, dst_t = src_page * self.PS, dst_page * self.PS
@@ -256,32 +276,29 @@ class TestDraftMHAView(unittest.TestCase):
         A pool built on the storage dtype turns every write into an integer
         cast -- silent garbage draft KV."""
         fp8 = torch.float8_e4m3fn
-        part = draft_part(
-            MHAGeometry(head_num=1, head_dim=16, v_head_dim=16, kv_cache_dtype=fp8)
-        )
-        host = MHASubPoolSpec(
-            name="full",
+        region = MHAGeometry(head_num=1, head_dim=16, v_head_dim=16, kv_cache_dtype=fp8)
+        placement = _placement(region)
+        host = token_sub_pool(
+            "full",
+            "down",
+            geometry=_mha(head_dim=8, dtype=fp8),
             layer_num=2,
-            head_num=2,
-            head_dim=8,
-            store_dtype=torch.uint8,
-            grow_direction="down",
-            draft_part=part,
+            fused_draft=placement,
         )
-        swa = _swa_spec(torch.uint8, head_dim=8)
-        pool = _fused_arena(
-            self.PAGES * self.PS * (host.entry_bytes() + swa.entry_bytes()),
+        swa = token_sub_pool(
+            "swa", "up", geometry=_mha(head_dim=8, dtype=fp8), layer_num=1
+        )
+        pool = arena_of(
             [host, swa],
-            self.PS,
-            _placement(part),
+            total_bytes=self.PAGES
+            * self.PS
+            * (host.layout.entry_bytes + swa.layout.entry_bytes),
+            device=_DEV,
+            enable_memory_saver=False,
+            page_size=self.PS,
+            fused_draft=placement,
         )
-        dp = DraftMHAView(
-            arena=pool,
-            host_spec=pool.spec("full"),
-            layout=pool.unit_layout("full"),
-            owner=draft_owner(0),
-            layer_lanes={0: 0},
-        )
+        dp = self._draft_pool(pool)
         self.assertEqual((dp.dtype, dp.store_dtype), (fp8, torch.uint8))
         # The fp8 bytes a write stores read back as the same fp8 values.
         loc = torch.tensor([3, 4], dtype=torch.int64)
@@ -308,13 +325,45 @@ class TestFusedStateHost(unittest.TestCase):
         self.assertEqual(s.host_entry_bytes(), 256)
         self.assertEqual(s.entry_bytes(), s.host_entry_bytes())
 
+    def test_a_state_entry_lays_out_only_a_state_part_with_lanes(self):
+        """The spec checks the draft part it lays out, as it checked its
+        region: K/V rows, a part without lanes, or a band with neither target
+        layers nor a draft part are refused."""
+        state = _state_placement().parts["mamba"]
+
+        def draft(geometry, runner_layers):
+            return DraftPartDecl(
+                name="draft.mamba",
+                lifetime=StateLifetime(),
+                geometry=geometry,
+                runner_layers=runner_layers,
+            )
+
+        self.assertIs(_mamba_spec(state).draft, state)
+        self.assertIs(_mamba_spec(state, layer_num=0).draft, state)
+        for reason, spec in (
+            ("draft STATE part", lambda: _mamba_spec(draft(_mha(), ((0,),)))),
+            ("needs a lane", lambda: _mamba_spec(draft(state.geometry, ((),)))),
+            ("empty target band", lambda: _mamba_spec(layer_num=0)),
+        ):
+            with (
+                self.subTest(refused=reason),
+                self.assertRaisesRegex(AssertionError, reason),
+            ):
+                spec()
+
     def _pool(self):
-        part = _state_draft()
-        mamba = _mamba_spec(part)
-        full = _host_spec()
-        total = 4 * full.entry_bytes() + self.SLOTS * mamba.entry_bytes()
-        pool = _fused_arena(
-            total, [full, mamba], 1, FusedDraftPlacement.from_parts({"mamba": part})
+        placement = _state_placement()
+        mamba = _mamba_spec(placement.parts["mamba"])
+        full = _host()
+        total = 4 * full.layout.entry_bytes + self.SLOTS * mamba.entry_bytes()
+        pool = arena_of(
+            [full, mamba],
+            total_bytes=total,
+            device=_DEV,
+            enable_memory_saver=False,
+            page_size=1,
+            fused_draft=placement,
         )
         return mamba, pool
 
@@ -326,7 +375,7 @@ class TestFusedStateHost(unittest.TestCase):
         entry = spec.entry_bytes()
         slot = 3
         lo = slot * entry
-        split = lo + spec.draft_offset_in_entry()
+        split = lo + spec.draft_block()[0]
         hi = (slot + 1) * entry
         for view in (*host_conv, host_temporal):
             for layer in range(view.shape[0]):
@@ -409,24 +458,26 @@ class TestFusedStateHost(unittest.TestCase):
         self.assertEqual(float(host.mamba_cache.conv[0][1][6].sum()), 0.0)
 
 
-def _mla_host_spec(draft=None):
+def _mla_host(fused_draft=None):
     # 32 B latent rows, two layers: a 64 B host entry before the draft parts.
-    return MLASubPoolSpec(
-        name="full",
+    return token_sub_pool(
+        "full",
+        "down",
+        geometry=MLAGeometry(
+            kv_lora_rank=8, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16
+        ),
         layer_num=2,
-        kv_lora_rank=8,
-        qk_rope_head_dim=8,
-        store_dtype=torch.bfloat16,
-        grow_direction="down",
-        draft_part=draft,
+        fused_draft=fused_draft,
     )
 
 
 def _mamba_filler_spec():
     """A minimal second sub-pool so the MLA host is not alone in the pool.
 
-    Deliberately not `_mamba_spec`, the subject of the fused-state tests: two
-    module-level defs of one name would silently leave only the last.
+    Deliberately not `_mamba_spec`: this one is a bystander with its own tiny
+    geometry, while `_mamba_spec` is the subject of the fused-state tests. Two
+    module-level defs of one name silently leave only the last, which is how
+    every `_mamba_spec(draft)` call started raising TypeError.
     """
     return MambaSubPoolSpec(
         name="mamba",
@@ -455,23 +506,31 @@ class TestFusedMLAHost(unittest.TestCase):
     PAGES = 8
 
     def _pool(self):
-        full = _mla_host_spec(_draft())
+        placement = _placement(_draft_rows())
+        full = _mla_host(placement)
         mamba = _mamba_filler_spec()
-        total = self.PAGES * self.PS * full.entry_bytes() + 4 * mamba.entry_bytes()
-        return _fused_arena(total, [full, mamba], self.PS, _placement(full.draft_part))
+        total = self.PAGES * self.PS * full.layout.entry_bytes + 4 * mamba.entry_bytes()
+        return arena_of(
+            [full, mamba],
+            total_bytes=total,
+            device=_DEV,
+            enable_memory_saver=False,
+            page_size=self.PS,
+            fused_draft=placement,
+        )
 
     def test_host_and_draft_writes_stay_byte_disjoint_within_a_slot(self):
         pool = self._pool()
-        full = pool.spec("full")
+        layout = pool.unit_layout("full")
         host_views = pool.view_rows("full", "kv")
         dk, dv = (
             pool.view_rows("full", family, draft_owner(0)) for family in ("k", "v")
         )
         raw = pool.raw
-        entry = full.entry_bytes()
+        entry = layout.entry_bytes
         t = 2 * self.PS + 1  # page 2, slot 1
         slot_lo = t * entry
-        split = slot_lo + full.draft_offset_in_entry()
+        split = slot_lo + _draft_start(layout)
         slot_hi = slot_lo + entry
         for layer_view in host_views:
             raw.zero_()
@@ -501,21 +560,31 @@ class TestRoutedDraftPool(CustomTestCase):
     PAGES = 8
 
     def _pool(self, *, symmetric=False):
-        geometry = MHAGeometry(
+        full_region = (
+            MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE)
+            if symmetric
+            else _draft_rows()
+        )
+        swa_region = MHAGeometry(
             head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=_DTYPE
         )
-        full_draft = draft_part(geometry) if symmetric else _draft()
-        swa_draft = draft_part(
-            geometry, host="swa", lifetime=WindowLifetime(window=_SWA_WINDOW)
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1], "swa": [1]},
+            geometries={"full": full_region, "swa": swa_region},
+            # This pool names its window sub-pool `swa`.
+            lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
         )
-        full = _host_spec(full_draft)
-        swa = _swa_spec(_DTYPE, draft_part=swa_draft)
-        total = self.PAGES * self.PS * (full.entry_bytes() + swa.entry_bytes())
-        return _fused_arena(
-            total,
+        full, swa = _host(placement), _swa(placement)
+        total = (
+            self.PAGES * self.PS * (full.layout.entry_bytes + swa.layout.entry_bytes)
+        )
+        return arena_of(
             [full, swa],
-            self.PS,
-            FusedDraftPlacement.from_parts({"full": full_draft, "swa": swa_draft}),
+            total_bytes=total,
+            device=_DEV,
+            enable_memory_saver=False,
+            page_size=self.PS,
+            fused_draft=placement,
         )
 
     def _draft_pool(self, pool):
@@ -549,8 +618,8 @@ class TestRoutedDraftPool(CustomTestCase):
             dp.set_kv_buffer(
                 layer, KVWriteLoc(loc, window_locs={window: loc}, physical=True), k, v
             )
-        swa_entry = pool.spec("swa").entry_bytes()
-        lo = 6 * swa_entry + pool.spec("swa").draft_offset_in_entry()
+        swa_entry = pool.unit_layout("swa").entry_bytes
+        lo = 6 * swa_entry + _draft_start(pool.unit_layout("swa"))
         nz = raw.nonzero()
         self.assertGreater(nz.numel(), 0)
         self.assertTrue(bool((nz >= lo).all() and (nz < 7 * swa_entry).all()))
@@ -562,17 +631,17 @@ class TestRoutedDraftPool(CustomTestCase):
         swa = torch.tensor([[2, 3, 4], [5, 6, 7]], dtype=torch.int64)
         values = []
         for layer_id, name in enumerate(("full", "swa")):
-            geometry = arena.spec(name).draft_part.geometry
+            draft = arena.sub_pool(name).part(KV_PART, owner=draft_owner(0)).geometry
             k = (
-                torch.arange(6 * geometry.head_dim, dtype=_DTYPE).view(
-                    6, 1, geometry.head_dim
+                torch.arange(6 * draft.head_dim, dtype=_DTYPE).view(
+                    6, 1, draft.head_dim
                 )
                 + 1
                 + layer_id * 64
             )
             v = (
-                -torch.arange(6 * geometry.v_head_dim, dtype=_DTYPE).view(
-                    6, 1, geometry.v_head_dim
+                -torch.arange(6 * draft.v_head_dim, dtype=_DTYPE).view(
+                    6, 1, draft.v_head_dim
                 )
                 - 1
                 - layer_id * 64
