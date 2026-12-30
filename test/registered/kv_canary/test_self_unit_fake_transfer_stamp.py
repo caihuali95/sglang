@@ -200,7 +200,16 @@ class _FakeTransferStampCases:
 
     def test_the_window_band_stamps_its_kept_tail_with_a_prefills_chain(self):
         manager = self._manager(self.full, self.window)
+        from sglang.srt.kv_canary.metrics import CanaryMetricsSink
+
+        sink = CanaryMetricsSink()
+        manager.attach_metrics_sink(sink)
+        manager.drain()
         self._stamp(manager)
+        manager.drain()
+        self.assertEqual(
+            sink.snapshot()["tokens"][("target", "write")], slot_counts(manager)[1]
+        )
         self.assertEqual(self._violations(manager), [])
         self._assert_stamped_rows()
         # Window slots 1..N hold the retained tail. Row 0 seeds its chain.

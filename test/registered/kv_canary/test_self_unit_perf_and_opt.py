@@ -401,6 +401,7 @@ class TestHotPathOptimizations(CustomTestCase):
         prompt = array("q", [100 + i for i in range(128)])
         outputs = [9001, 9002, 9003, 9004]
         cursor = ExpectedPrefix()
+        # Advance step-by-step across overlap alternation (seq_len vs seq_len-1/2).
         ref_128 = ExpectedPrefix().through(prompt, outputs, 128)
         ref_129 = ExpectedPrefix().through(prompt, outputs, 129)
         ref_130 = ExpectedPrefix().through(prompt, outputs, 130)
@@ -408,6 +409,7 @@ class TestHotPathOptimizations(CustomTestCase):
 
         self.assertEqual(cursor.through(prompt, outputs, 128), ref_128)
         self.assertEqual(cursor.through(prompt, outputs, 129), ref_129)
+        # Step back by 1 must hit rolling window without resetting cursor.length!
         self.assertEqual(cursor.through(prompt, outputs, 128), ref_128)
         self.assertEqual(cursor.length, 129)
         self.assertEqual(cursor.through(prompt, outputs, 130), ref_130)
@@ -415,6 +417,7 @@ class TestHotPathOptimizations(CustomTestCase):
         self.assertEqual(cursor.through(prompt, outputs, 129), ref_129)
         self.assertEqual(cursor.through(prompt, outputs, 130), ref_130)
         self.assertEqual(cursor.length, 131)
+        # Rewind beyond rolling window still recomputes exact digest.
         ref_64 = ExpectedPrefix().through(prompt, outputs, 64)
         self.assertEqual(cursor.through(prompt, outputs, 64), ref_64)
         self.assertEqual(cursor.length, 64)
@@ -455,9 +458,269 @@ class TestHotPathOptimizations(CustomTestCase):
         handler.step(
             compute_on_device=compute, postprocess_on_host=post, blocking=False
         )
+        # Reuses exact same pre-allocated pinned host buffer (zero cudaHostAlloc).
         self.assertEqual(handler._host_pool["v"].data_ptr(), first_buf_ptr)
         handler.drain(post)
         self.assertEqual(seen, [7, 42])
+
+    def test_chunked_4way_ilp_state_digest_matches_reference_bit_for_bit(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        from sglang.kernels.ops.kv_canary.state import (
+            StateEntryDescriptor,
+            StateEntryDeviceTable,
+            compute_state_entry_meta_hash,
+            launch_state_canary_seal_kernel,
+            launch_state_canary_verify_kernel,
+        )
+        from sglang.kernels.ops.kv_canary.state_ref import (
+            launch_state_canary_seal_torch_reference,
+        )
+
+        device = torch.device("cuda")
+        # Exercise small (<32KiB), exact multi-chunk (128KiB), and odd unaligned tail (70003B).
+        shapes = [(6, 515), (6, 131072), (6, 70003)]
+        entries = []
+        for idx, shp in enumerate(shapes):
+            t = torch.randint(0, 255, shp, dtype=torch.uint8, device=device)
+            entries.append(
+                StateEntryDescriptor(
+                    role="ssm" if idx > 0 else "conv",
+                    stream_idx=0,
+                    layer_id=idx,
+                    tensor=t,
+                    slice_axis=0,
+                    conv_shard_groups=None,
+                    meta_hash=compute_state_entry_meta_hash(
+                        role="ssm" if idx > 0 else "conv",
+                        stream_idx=0,
+                        layer_id=idx,
+                        shape_per_slot=shp[1:],
+                        dtype_str=str(t.dtype),
+                        slice_axis=0,
+                        conv_shard_groups=None,
+                    ),
+                )
+            )
+        table = StateEntryDeviceTable.from_entries(entries, device=device)
+        # 1 + ceil(131072/chunk) + ceil(70003/chunk) digest chunks across the 3 logical entries.
+        from sglang.kernels.ops.kv_canary.state_ref import STATE_DIGEST_CHUNK_BYTES
+
+        expected_chunks = sum(
+            max(1, (shp[1] + STATE_DIGEST_CHUNK_BYTES - 1) // STATE_DIGEST_CHUNK_BYTES)
+            for shp in shapes
+        )
+        self.assertEqual(table.num_digest_chunks, expected_chunks)
+        slots = torch.tensor([1, 2, 4], dtype=torch.int64, device=device)
+        tags = torch.tensor([11111, 22222, 44444], dtype=torch.int64, device=device)
+        rec_cuda = torch.zeros((6, 2), dtype=torch.int64, device=device)
+        rec_ref = torch.zeros((6, 2), dtype=torch.int64, device=device)
+        launch_state_canary_seal_kernel(
+            records=rec_cuda,
+            slots=slots,
+            expected_prefix_tags=tags,
+            entry_table=table,
+            shard_layout_hash=0x987654321ABCDEF,
+        )
+        launch_state_canary_seal_torch_reference(
+            records=rec_ref,
+            slots=slots,
+            expected_prefix_tags=tags,
+            entry_tensors=table.tensors,
+            entry_meta_hashes=table.meta_hashes_host,
+            shard_layout_hash=0x987654321ABCDEF,
+        )
+        self.assertTrue(torch.equal(rec_cuda, rec_ref))
+        # Flip last tail byte of odd 70003B entry in slot 4 -> MUST catch!
+        entries[2].tensor[4, -1] ^= 1
+        out_fail = torch.zeros((3,), dtype=torch.int64, device=device)
+        launch_state_canary_verify_kernel(
+            records=rec_cuda,
+            slots=slots,
+            expected_prefix_tags=tags,
+            entry_table=table,
+            shard_layout_hash=0x987654321ABCDEF,
+            out_fail_bits=out_fail,
+        )
+        self.assertEqual(out_fail[0].item(), 0)
+        self.assertEqual(out_fail[1].item(), 0)
+        self.assertNotEqual(out_fail[2].item(), 0)
+
+    def test_fused_multicta_state_verify_seal_high_chunks_and_self_reset(self) -> None:
+        """Verify last-CTA atomic completion fused verify/seal across >128 chunks
+        (multi-tile __ldcg fold), inactive/missing/OOB slots, repeated replays
+        with self-resetting slot_done counters, and inline label tag derivation."""
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        from sglang.kernels.ops.kv_canary.consts import (
+            CANARY_FIELDS_PER_SLOT,
+            STATE_TAG_MISSING_EVIDENCE,
+            VIOLATION_FIELDS,
+            canary_chain_initial_hash,
+            to_signed_int64,
+        )
+        from sglang.kernels.ops.kv_canary.label_rows import LABEL_BYTES
+        from sglang.kernels.ops.kv_canary.state import (
+            StateEntryDescriptor,
+            StateEntryDeviceTable,
+            compute_role_hash,
+            compute_state_entry_meta_hash,
+            launch_state_canary_derive_tags_from_labels_kernel,
+            launch_state_canary_seal_kernel,
+            launch_state_canary_verify_kernel,
+        )
+        from sglang.kernels.ops.kv_canary.state_ref import (
+            STATE_DIGEST_CHUNK_BYTES,
+            launch_state_canary_seal_torch_reference,
+        )
+
+        device = torch.device("cuda")
+        # 5 tensors of 40 chunks each = 200 chunks (exercises multi-tile fold > 128).
+        entries = []
+        for idx in range(5):
+            t = torch.randint(
+                0,
+                255,
+                (6, 40 * STATE_DIGEST_CHUNK_BYTES),
+                dtype=torch.uint8,
+                device=device,
+            )
+            entries.append(
+                StateEntryDescriptor(
+                    role="ssm",
+                    stream_idx=0,
+                    layer_id=idx,
+                    tensor=t,
+                    slice_axis=0,
+                    conv_shard_groups=None,
+                    meta_hash=compute_state_entry_meta_hash(
+                        role="ssm",
+                        stream_idx=0,
+                        layer_id=idx,
+                        shape_per_slot=(40 * STATE_DIGEST_CHUNK_BYTES,),
+                        dtype_str=str(t.dtype),
+                        slice_axis=0,
+                        conv_shard_groups=None,
+                    ),
+                )
+            )
+        table = StateEntryDeviceTable.from_entries(entries, device=device)
+        self.assertEqual(table.num_digest_chunks, 200)
+
+        slots = torch.tensor([1, 2, 0, 3, 99], dtype=torch.int64, device=device)
+        tags = torch.tensor(
+            [1111, 2222, 0, STATE_TAG_MISSING_EVIDENCE, 5555],
+            dtype=torch.int64,
+            device=device,
+        )
+        slot_done = torch.zeros((5,), dtype=torch.int32, device=device)
+        rec_fused = torch.zeros((6, 2), dtype=torch.int64, device=device)
+        rec_ref = torch.zeros((6, 2), dtype=torch.int64, device=device)
+        vring = torch.zeros((16, VIOLATION_FIELDS), dtype=torch.int64, device=device)
+        vidx = torch.zeros((1,), dtype=torch.int32, device=device)
+        krun = torch.zeros((1,), dtype=torch.int64, device=device)
+        aout = torch.zeros((3,), dtype=torch.int64, device=device)
+
+        launch_state_canary_seal_kernel(
+            records=rec_fused,
+            slots=slots,
+            expected_prefix_tags=tags,
+            entry_table=table,
+            shard_layout_hash=0x123456789ABCDEF,
+            violation_ring=vring,
+            violation_write_index=vidx,
+            slot_done=slot_done,
+        )
+        # slot_done MUST self-reset to 0 after every replay!
+        self.assertEqual(slot_done.cpu().tolist(), [0, 0, 0, 0, 0])
+        self.assertEqual(int(vidx.item()), 2)  # slot 3 missing + slot 99 OOB
+
+        launch_state_canary_seal_torch_reference(
+            records=rec_ref,
+            slots=slots[:2],
+            expected_prefix_tags=tags[:2],
+            entry_tensors=table.tensors,
+            entry_meta_hashes=table.meta_hashes_host,
+            shard_layout_hash=0x123456789ABCDEF,
+        )
+        self.assertTrue(torch.equal(rec_fused[:3], rec_ref[:3]))
+
+        # Repeated fused verify calls (verify self-resetting slot_done + exact async counts).
+        for rep in range(3):
+            out_fail = torch.full((5,), -1, dtype=torch.int64, device=device)
+            launch_state_canary_verify_kernel(
+                records=rec_fused,
+                slots=slots,
+                expected_prefix_tags=tags,
+                entry_table=table,
+                shard_layout_hash=0x123456789ABCDEF,
+                out_fail_bits=out_fail,
+                kernel_run_counter=krun,
+                async_outcomes_row=aout,
+                slot_done=slot_done,
+            )
+            self.assertEqual(slot_done.cpu().tolist(), [0, 0, 0, 0, 0])
+            self.assertEqual(out_fail[:3].cpu().tolist(), [0, 0, 0])
+            self.assertNotEqual(int(out_fail[3].item()), 0)
+            self.assertNotEqual(int(out_fail[4].item()), 0)
+            self.assertEqual(int(krun.item()), rep + 1)
+        # 3 reps x (2 verified, 2 failed, 1 skipped).
+        self.assertEqual(aout.cpu().tolist(), [6, 6, 3])
+
+        labels = torch.zeros((8, LABEL_BYTES), dtype=torch.uint8, device=device)
+        labels_i64 = labels.view(torch.int64).view(8, CANARY_FIELDS_PER_SLOT)
+        h0 = canary_chain_initial_hash()
+        labels_i64[4, 0] = 77
+        labels_i64[4, 1] = 0
+        labels_i64[4, 2] = to_signed_int64(h0)
+        out_tags = torch.zeros((2,), dtype=torch.int64, device=device)
+        rec_inline = torch.zeros((6, 2), dtype=torch.int64, device=device)
+        launch_state_canary_derive_tags_from_labels_kernel(
+            canary_buf=labels,
+            kv_slots=torch.tensor([4, 4], dtype=torch.int64, device=device),
+            seq_lens=torch.tensor([1, 1], dtype=torch.int64, device=device),
+            domain_hashes=torch.tensor([123, 456], dtype=torch.int64, device=device),
+            active_mask=torch.tensor([1, 0], dtype=torch.uint8, device=device),
+            enable_flag=torch.tensor([1], dtype=torch.int32, device=device),
+            role_hash=compute_role_hash("mamba_slot"),
+            out_tags=out_tags,
+        )
+        launch_state_canary_seal_kernel(
+            expected_prefix_tags=out_tags,
+            records=rec_inline,
+            slots=torch.tensor([1, 2], dtype=torch.int64, device=device),
+            entry_table=table,
+            shard_layout_hash=0x123456789ABCDEF,
+            slot_done=slot_done[:2],
+        )
+        self.assertEqual(slot_done[:2].cpu().tolist(), [0, 0])
+        self.assertNotEqual(int(out_tags[0].item()), 0)
+        self.assertEqual(int(out_tags[1].item()), 0)
+        self.assertEqual(int(rec_inline[1, 0].item()), int(out_tags[0].item()))
+        self.assertEqual(int(rec_inline[2, 0].item()), 0)
+        # Verify inline-sealed slot 1 passes cleanly and detects 1-byte flip!
+        out_fail_1 = torch.zeros((1,), dtype=torch.int64, device=device)
+        launch_state_canary_verify_kernel(
+            records=rec_inline,
+            slots=torch.tensor([1], dtype=torch.int64, device=device),
+            expected_prefix_tags=out_tags[:1],
+            entry_table=table,
+            shard_layout_hash=0x123456789ABCDEF,
+            out_fail_bits=out_fail_1,
+            slot_done=slot_done[:1],
+        )
+        self.assertEqual(int(out_fail_1[0].item()), 0)
+        entries[4].tensor[1, -1] ^= 1
+        launch_state_canary_verify_kernel(
+            records=rec_inline,
+            slots=torch.tensor([1], dtype=torch.int64, device=device),
+            expected_prefix_tags=out_tags[:1],
+            entry_table=table,
+            shard_layout_hash=0x123456789ABCDEF,
+            out_fail_bits=out_fail_1,
+            slot_done=slot_done[:1],
+        )
+        self.assertNotEqual(int(out_fail_1[0].item()), 0)
 
     def test_expected_prefix_fast_path_matches_python_for_list_tuple_and_outputs(
         self,
@@ -474,6 +737,7 @@ class TestHotPathOptimizations(CustomTestCase):
         prompt_list = [1000 + i * 7 for i in range(512)]
         outputs_list = [50000 + i * 13 for i in range(96)]
 
+        # Pure-Python ground truth.
         ref = canary_chain_initial_hash()
         all_toks = prompt_list + outputs_list
         for pos, tok in enumerate(all_toks):
@@ -491,11 +755,13 @@ class TestHotPathOptimizations(CustomTestCase):
             got_end = ep.through(seq_obj, outputs_list, len(all_toks))
             self.assertEqual(got_end, ref)
             self.assertEqual(ep.length, len(all_toks))
+            # Check rolling history hit for pre-extend point (256 -> 512).
             ref_mid = canary_chain_initial_hash()
             for pos in range(256):
                 ref_mid = canary_chain_extend_hash(ref_mid, prompt_list[pos], pos)
             self.assertEqual(got_mid, ref_mid)
 
+        # Out-of-range int64 cleanly falls back to Python loop without crashing.
         huge = [1 << 63] * 40
         ep_huge = ExpectedPrefix()
         got_huge = ep_huge.through(huge, [], 40)

@@ -92,6 +92,7 @@ class CanaryConfig:
     stats_print_every_n_steps: int
     fold_v_into_fingerprint: bool = False
     draft_verify_stride: int = 1
+    state_layers: str = "all"
 
     @classmethod
     def from_env(cls) -> CanaryConfig:
@@ -135,6 +136,11 @@ class CanaryConfig:
             raise ValueError(
                 f"kv-canary: SGLANG_KV_CANARY_DRAFT_VERIFY_STRIDE must be >= 1, got {draft_verify_stride}"
             )
+        from sglang.srt.kv_canary.state_canary import normalize_state_layers_policy
+
+        state_layers = normalize_state_layers_policy(
+            envs.SGLANG_KV_CANARY_STATE_LAYERS.get()
+        )
         return cls(
             mode=mode,
             ring_capacity=envs.SGLANG_KV_CANARY_RING_CAPACITY.get(),
@@ -146,4 +152,5 @@ class CanaryConfig:
             stats_print_every_n_steps=envs.SGLANG_KV_CANARY_STATS_PRINT_EVERY_N_STEPS.get(),
             fold_v_into_fingerprint=envs.SGLANG_KV_CANARY_ENABLE_MHA_V.get(),
             draft_verify_stride=draft_verify_stride,
+            state_layers=state_layers,
         )

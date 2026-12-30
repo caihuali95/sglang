@@ -509,6 +509,60 @@ def launch_state_canary_derive_tags_from_labels_kernel(
     )
 
 
+def launch_state_canary_prepare_forward_kernel(
+    *,
+    req_pool_indices: torch.Tensor,
+    req_to_mamba: torch.Tensor,
+    state_id_v2p: torch.Tensor | None,
+    req_to_token: torch.Tensor,
+    seq_lens: torch.Tensor | None,
+    extend_prefix_lens: torch.Tensor | None,
+    out_cache_loc: torch.Tensor | None,
+    canary_buf: torch.Tensor | None,
+    domain_hashes: torch.Tensor | None,
+    cpu_pre_tags: torch.Tensor | None,
+    unverif_mask: torch.Tensor | None,
+    is_extend: bool,
+    cpu_missing_pre: bool,
+    need_post_kv_slots: bool,
+    role_hash: int,
+    out_req_indices: torch.Tensor,
+    out_phys_slots: torch.Tensor,
+    out_pre_tags: torch.Tensor,
+    out_post_kv_slots: torch.Tensor,
+    out_seq_lens: torch.Tensor,
+    out_active_mask: torch.Tensor,
+) -> None:
+    """Single-CTA fused GPU preparation of physical slots, pre-tags, and post KV slots."""
+    if req_pool_indices.numel() == 0:
+        return
+    label_rows = as_label_rows(canary_buf) if canary_buf is not None else None
+    module = _jit_state_canary_module()
+    module.state_canary_prepare_forward_cuda(
+        req_pool_indices.contiguous(),
+        req_to_mamba.contiguous(),
+        state_id_v2p.contiguous() if state_id_v2p is not None else None,
+        req_to_token,
+        seq_lens.contiguous() if seq_lens is not None else None,
+        extend_prefix_lens.contiguous() if extend_prefix_lens is not None else None,
+        out_cache_loc.contiguous() if out_cache_loc is not None else None,
+        label_rows,
+        domain_hashes,
+        cpu_pre_tags,
+        unverif_mask,
+        bool(is_extend),
+        bool(cpu_missing_pre),
+        bool(need_post_kv_slots),
+        int(role_hash),
+        out_req_indices,
+        out_phys_slots,
+        out_pre_tags,
+        out_post_kv_slots,
+        out_seq_lens,
+        out_active_mask,
+    )
+
+
 @cache_once
 def _jit_state_canary_module() -> Module:
     return load_jit(
@@ -525,6 +579,10 @@ def _jit_state_canary_module() -> Module:
             (
                 "state_canary_derive_tags_from_labels_cuda",
                 "canary::state_canary_derive_tags_from_labels_cuda",
+            ),
+            (
+                "state_canary_prepare_forward_cuda",
+                "canary::state_canary_prepare_forward_cuda",
             ),
         ],
     )

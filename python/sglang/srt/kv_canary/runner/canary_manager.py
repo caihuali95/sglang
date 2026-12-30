@@ -49,6 +49,7 @@ from sglang.srt.managers.auxiliary_output import append_auxiliary_output
 from sglang.srt.utils import create_device_stream
 
 if TYPE_CHECKING:
+    from sglang.srt.kv_canary.state_canary import StateCanaryManager
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
@@ -93,6 +94,10 @@ class CanaryManager:
         self._last_launch_read_shared_tables_after_forward: bool = False
         self._active_single_forward_manager_index: Optional[int] = None
         self._model_forward_bracket_depth: int = 0
+        self._state_canary: Optional[StateCanaryManager] = None
+        self._runner_ids = None
+        self._decode_prefix_reuse_tokens: int = 0
+        self._decode_prefix_reuse_reqs: int = 0
         self._runner_label: str = runner_label
         self._metrics_sink: Optional[CanaryMetricsSink] = None
 
@@ -210,6 +215,11 @@ class CanaryManager:
             outer_step_counter_getter=self._get_outer_step_counter,
             sweep_orchestrator=self._sweep_orchestrator,
             d2h_stream=self._d2h_stream,
+            decode_prefix_reuse_getter=lambda: (
+                self._decode_prefix_reuse_tokens,
+                self._decode_prefix_reuse_reqs,
+            ),
+            state_canary_getter=lambda: self._state_canary,
         )
 
         self._workspace = ForwardWorkspace.allocate(
@@ -247,13 +257,75 @@ class CanaryManager:
             for index in range(num_sfms)
         )
 
+    @property
+    def decode_prefix_reuse(self) -> int:
+        """Total decoder-side reused prefix tokens (distinct from prefill cache hits)."""
+        return self._decode_prefix_reuse_tokens
+
+    @property
+    def decode_prefix_reuse_reqs(self) -> int:
+        return self._decode_prefix_reuse_reqs
+
+    def record_decode_prefix_reuse(self, reused_tokens: int) -> None:
+        if reused_tokens > 0:
+            self._decode_prefix_reuse_tokens += int(reused_tokens)
+            self._decode_prefix_reuse_reqs += 1
+
+    @property
+    def state_canary(self) -> Optional[StateCanaryManager]:
+        return self._state_canary
+
     def attach_metrics_sink(self, sink: CanaryMetricsSink) -> None:
         self._metrics_sink = sink
         self._violation_reporter.attach_metrics_sink(sink)
         self._stats_logger.attach_metrics_sink(sink)
+        if self._state_canary is not None:
+            self._state_canary.attach_metrics_sink(sink)
         for sfm in self._single_forward_managers:
             sfm._enable_warner._runner_label = self._runner_label
             sfm._enable_warner.attach_metrics_sink(sink)
+
+    def attach_state_canary(
+        self, state_canary: StateCanaryManager, *, runner_ids=None
+    ) -> None:
+        self._state_canary = state_canary
+        self._runner_ids = runner_ids
+        if self._metrics_sink is not None:
+            state_canary.attach_metrics_sink(self._metrics_sink)
+        self._perturb_manager.attach_state_canary(state_canary)
+
+    def _full_band_labels(self) -> Optional[torch.Tensor]:
+        if self._full_band_index is None:
+            return None
+        return self._bands[self._full_band_index].labels
+
+    def verify_state_before_forward(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        runner_ids=None,
+    ) -> None:
+        if self._state_canary is None:
+            return
+        use_runner_ids = runner_ids if runner_ids is not None else self._runner_ids
+        self._state_canary.verify_before_forward(
+            forward_batch,
+            req_to_token_pool=self._req_to_token_pool,
+            runner_ids=use_runner_ids,
+            full_band_labels=self._full_band_labels(),
+        )
+
+    def seal_state_after_forward(
+        self, forward_batch: ForwardBatch, *, runner_ids=None
+    ) -> None:
+        if self._state_canary is None:
+            return
+        self._state_canary.seal_after_forward(
+            forward_batch,
+            req_to_token_pool=self._req_to_token_pool,
+            runner_ids=runner_ids if runner_ids is not None else self._runner_ids,
+            full_band_labels=self._full_band_labels(),
+        )
 
     @property
     def num_prefix_bands(self) -> int:
@@ -470,6 +542,8 @@ class CanaryManager:
         self._last_launch_read_shared_tables_after_forward = (
             self.reads_shared_tables_after_forward
         )
+        if self._state_canary is not None:
+            self.seal_state_after_forward(maybe_inaccurate_forward_batch)
         self._perturb_manager.perturb_post_forward(
             maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch
         )
@@ -658,6 +732,8 @@ class CanaryManager:
             single_forward_manager.phase_checker.enable_assert()
         self._device_state.enable_chain_position_assert.fill_(1)
         self._init_finished = True
+        if self._state_canary is not None:
+            self._state_canary.mark_init_finished()
 
     def attach_radix_cache(self, radix_cache: BasePrefixCache) -> None:
         refuse_unsupported_at_serving(
@@ -685,6 +761,7 @@ class CanaryManager:
         if committed_prefix >= num_tokens:
             return
         device = slots.device
+        self._stats_logger.invalidate_idle_snapshot()
         # A one-step EAGLE row at p holds token p + 1, including the first
         # output at the last prompt position. Target rows start at token 0.
         prompt = torch.tensor(
