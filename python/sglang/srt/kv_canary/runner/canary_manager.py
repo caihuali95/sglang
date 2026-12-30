@@ -130,7 +130,24 @@ class CanaryManager:
         num_sfms = max(1, speculative_num_steps - 1) if is_eagle_draft_decode else 1
         # Slot 0 is the ring write index, followed by one enable flag for
         # each inner forward. All producers write these capture-stable views.
-        step_status = torch.zeros(1 + num_sfms, dtype=torch.int32, device=device)
+        # With one target band, live prefix pairs immediately follow the two
+        # int32 status words. Graph writes go straight to these stable views.
+        self._packed_output = None
+        self._prefix_snapshot: tuple[torch.Tensor, torch.Event] | None = None
+        observations = None
+        if (
+            not is_eagle_draft_decode
+            and len(self._bands) == 1
+            and device.type == "cuda"
+        ):
+            lanes = launch_capacities.per_forward_write_req_capacity
+            self._packed_output = torch.empty(
+                1 + 2 * lanes, dtype=torch.int64, device=device
+            )
+            step_status = self._packed_output[:1].view(torch.int32).zero_()
+            observations = self._packed_output[1:].view(1, lanes, 2)
+        else:
+            step_status = torch.zeros(1 + num_sfms, dtype=torch.int32, device=device)
         self._delayed_status = DelayedHostInts(step_status, ring_size=8)
         self._status_indices: tuple[int, ...] = ()
         if is_eagle_draft_decode and config.draft_verify_stride > 1:
@@ -236,6 +253,7 @@ class CanaryManager:
             enable_write_input_assert=config.enable_write_input_assert,
             enable_info=self._canary_info_band is not None,
             observe_prefix=not is_eagle_draft_decode,
+            observations=observations,
             token_shifts=tuple(b.kv_token_id_vs_position_offset for b in self._bands),
             num_bands=len(self._bands),
             verify_capacity=launch_capacities.per_forward_verify_capacity,
@@ -381,7 +399,12 @@ class CanaryManager:
 
     def prefix_result(
         self, before: int, lanes: int
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Event]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | None
+    ):
         if (
             getattr(self, "_failed", False)
             or self._workspace.observations is None
@@ -412,6 +435,11 @@ class CanaryManager:
             return pairs, offsets, hashes
         width = getattr(self, "_candidate_width", 0)
         if not width:
+            if (
+                self._prefix_snapshot is not None
+                and self._prefix_snapshot[0].shape == observed.shape
+            ):
+                return self._prefix_snapshot
             return observed
         # Top-k 1 only. The label at p already holds H(p), and the last
         # sealed row supplied H(P + width). One fused kernel per band packs
@@ -516,6 +544,7 @@ class CanaryManager:
         if not self._init_finished or self._failed:
             return
         self._outer_step_counter += 1
+        self._prefix_snapshot = None
         if self._delayed_status is not None:
             meta = (0,) if (observe_enable and self._single_forward_managers) else ()
             for prev, prev_indices in self._delayed_status.step_nonblocking(meta=meta):
@@ -590,6 +619,7 @@ class CanaryManager:
             raise RuntimeError(
                 "kv-canary: manager failed closed after an aborted forward step"
             )
+        self._prefix_snapshot = None
         step_before = self._outer_step_counter
         try:
             self._pre_ops_outside_graph(
@@ -612,6 +642,7 @@ class CanaryManager:
         except BaseException:
             self._failed = True
             self._active_capture_decode_state_bs = 0
+            self._prefix_snapshot = None
             self._outer_step_counter = step_before
             for idx in single_forward_indices:
                 sfm = self._single_forward_managers[idx]
@@ -685,12 +716,38 @@ class CanaryManager:
             self._candidate_width = 0
             self._candidate_ragged_tokens = 0
         self._outer_step_counter += 1
+        status = self._snapshot_decode_result(maybe_inaccurate_forward_batch)
         for prev, prev_indices in self._delayed_status.step_nonblocking(
-            meta=tuple(single_forward_indices)
+            meta=tuple(single_forward_indices), snapshot=status
         ):
             self._observe_status(prev, prev_indices)
         self._health_checker.step()
         self._stats_logger.step()
+
+    def _snapshot_decode_result(
+        self, batch: ForwardBatch
+    ) -> tuple[torch.Tensor, torch.Event] | None:
+        if self._packed_output is None or not batch.forward_mode.is_decode():
+            return None
+        lanes = int(batch.batch_size)
+        if not 0 < lanes <= self._workspace.observations.shape[1]:
+            return None
+        # The status queue can drain before the scheduler consumes a prefix.
+        # Each view holds its own reference to the pinned storage and event.
+        src = self._packed_output[: 1 + 2 * lanes]
+        host = torch.empty_like(src, device="cpu", pin_memory=True)
+        done = torch.cuda.Event()
+        # Preserve a small device snapshot before the next replay can reuse
+        # the producer. The existing D2H stream can copy it during sampling.
+        saved = src.clone()
+        stream = self._d2h_stream
+        stream.wait_stream(torch.cuda.current_stream(src.device))
+        with torch.cuda.stream(stream):
+            host.copy_(saved, non_blocking=True)
+            saved.record_stream(stream)
+            done.record(stream)
+        self._prefix_snapshot = host[1:].view(1, lanes, 2), done
+        return host[:1].view(torch.int32), done
 
     def _observe_status(
         self,

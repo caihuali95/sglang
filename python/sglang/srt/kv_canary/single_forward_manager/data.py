@@ -85,6 +85,7 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         enable_write_input_assert: bool = False,
         enable_info: bool = False,
         observe_prefix: bool = True,
+        observations: torch.Tensor | None = None,
         token_shifts: tuple[int, ...] | None = None,
         write_req_capacity: int,
         write_entry_capacity: int,
@@ -102,11 +103,10 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         shifts = token_shifts or (0,) * num_bands
         lanes = write_req_capacity
         prefix_lens = torch.zeros(lanes, dtype=torch.int64, device=device)
-        observations = (
-            torch.empty((num_bands, lanes, 2), dtype=torch.int64, device=device)
-            if observe_prefix
-            else None
-        )
+        if observe_prefix and observations is None:
+            observations = torch.empty(
+                (num_bands, lanes, 2), dtype=torch.int64, device=device
+            )
         return cls(
             req_pool_indices=torch.zeros_like(prefix_lens),
             prefix_lens=prefix_lens,

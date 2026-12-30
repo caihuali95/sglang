@@ -36,35 +36,47 @@ class DelayedHostInts:
             for _ in range(self._ring_size)
         ]
         self._events = [self._module.Event() for _ in range(self._ring_size)]
-        self._metas: list[Any] = [None] * self._ring_size
+        self._pending: list[tuple[torch.Tensor, torch.Event, Any] | None] = [
+            None
+        ] * self._ring_size
         self._head = 0
         self._count = 0
 
-    def _pop(self) -> tuple[list[int], Any]:
-        slot = self._head
-        result = self._hosts[slot].tolist(), self._metas[slot]
-        self._metas[slot] = None
-        self._head = (slot + 1) % self._ring_size
-        self._count -= 1
-        return result
+    def _front(self) -> tuple[torch.Tensor, torch.Event, Any]:
+        item = self._pending[self._head]
+        assert item is not None
+        return item
 
-    def _enqueue(self, meta: Any) -> None:
+    def _pop(self) -> tuple[list[int], Any]:
+        host, _, meta = self._front()
+        self._pending[self._head] = None
+        self._head = (self._head + 1) % self._ring_size
+        self._count -= 1
+        return host.tolist(), meta
+
+    def _enqueue(
+        self, meta: Any, snapshot: tuple[torch.Tensor, torch.Event] | None = None
+    ) -> None:
         slot = (self._head + self._count) % self._ring_size
-        self._hosts[slot].copy_(self._source, non_blocking=True)
-        self._events[slot].record(self._module.current_stream(self._source.device))
-        self._metas[slot] = meta
+        if snapshot is None:
+            host, event = self._hosts[slot], self._events[slot]
+            host.copy_(self._source, non_blocking=True)
+            event.record(self._module.current_stream(self._source.device))
+        else:
+            host, event = snapshot
+        self._pending[slot] = host, event, meta
         self._count += 1
 
     def drain(self) -> list[int] | None:
         if not self._count:
             return None
-        self._events[self._head].synchronize()
+        self._front()[1].synchronize()
         return self._pop()[0]
 
     def drain_all(self) -> list[tuple[list[int], Any]]:
         out = []
         while self._count:
-            self._events[self._head].synchronize()
+            self._front()[1].synchronize()
             out.append(self._pop())
         return out
 
@@ -73,16 +85,21 @@ class DelayedHostInts:
         self._enqueue(None)
         return value
 
-    def step_nonblocking(self, meta: Any = None) -> list[tuple[list[int], Any]]:
+    def step_nonblocking(
+        self,
+        meta: Any = None,
+        *,
+        snapshot: tuple[torch.Tensor, torch.Event] | None = None,
+    ) -> list[tuple[list[int], Any]]:
         ready = []
         while self._count:
-            event = self._events[self._head]
+            event = self._front()[1]
             if not event.query():
                 if self._count < self._ring_size:
                     break
                 event.synchronize()
             ready.append(self._pop())
-        self._enqueue(meta)
+        self._enqueue(meta, snapshot)
         return ready
 
 
