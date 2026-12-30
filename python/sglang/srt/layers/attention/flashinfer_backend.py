@@ -1145,13 +1145,13 @@ class FlashInferAttnBackend(AttentionBackend):
             assert_buffer_fits(
                 n, swa_out_cache_loc.shape[0], "CUDA graph SWA write-location buffer"
             )
-            swa_out_cache_loc[n:].zero_()
             if in_capture:
-                swa_out_cache_loc[:n].zero_()
+                swa_out_cache_loc.zero_()
             else:
-                swa_out_cache_loc[:n].copy_(
-                    self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
+                self.runner_ids.fill_graph_write_ids(
+                    forward_batch, IdSpaceKind.SLIDING_WINDOW, swa_out_cache_loc[:n]
                 )
+                swa_out_cache_loc[n:].zero_()
             if bind_metadata:
                 self.forward_metadata.swa_out_cache_loc = swa_out_cache_loc[:n]
 
@@ -2863,13 +2863,14 @@ class FlashInferMultiStepDraftBackend:
                 backend.draft_suffix_tokens = self.draft_window_size + step
         self.runner_ids = model_runner.runner_ids
 
-    def _step_writes(self, forward_batch, step: int):
+    def _step_writes(self, forward_batch, step: int, *, graph_refill: bool = False):
         return draft_step_writes(
             forward_batch,
             step,
             topk=self.topk,
             num_steps=self.speculative_num_steps,
             enabled=self.attn_backends[step].use_sliding_window_kv_pool,
+            graph_refill=graph_refill,
         )
 
     def common_template(
@@ -3105,7 +3106,7 @@ class FlashInferMultiStepDraftBackend:
 
         def call_fn(i, fb):
             inner_fb = build_inner_fb_view(fb, bs=bs, forward_mode=ForwardMode.DECODE)
-            with self._step_writes(inner_fb, i):
+            with self._step_writes(inner_fb, i, graph_refill=True):
                 self.attn_backends[i].init_forward_metadata_out_graph(
                     inner_fb, in_capture=in_capture
                 )

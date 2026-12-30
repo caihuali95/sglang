@@ -171,19 +171,32 @@ class IterationIds:
         *,
         kind: IdSpaceKind = IdSpaceKind.FULL,
         cols: Optional[Cols] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         """The write window as `reader`'s ``kind`` sub-pool indexes it, or None
         when its pool has no such sub-pool. ``cols`` selects part of a
         ``[batch, window]`` window, for a forward that writes only part of it:
         a slice of columns (a draft step ahead of the verify window it opens),
         or a flat index into the window, -1 naming the sink (a ragged verify's
-        packed rows)."""
+        packed rows). With a graph buffer, copy the selected columns directly
+        into it and clear the padded lanes to the sink."""
         space = reader.space(kind)
         if space is None:
             return None
         if space.key not in self._write_ids:
             self._write_ids[space.key] = self._window_in(space)
-        return self._cols(self._write_ids[space.key], cols)
+        ids = self._write_ids[space.key]
+        if out is None or ids is None:
+            return self._cols(ids, cols)
+        if isinstance(cols, slice) and ids.numel():
+            # Keep the 2D view so even a cropped, strided window needs no pack.
+            src = ids.view(self.req_pool_indices.numel(), -1)[:, cols]
+        else:
+            src = self._cols(ids, cols)
+        n = src.numel()
+        out[:n].view_as(src).copy_(src)
+        out[n:].zero_()
+        return out
 
     def _window_in(self, space: IdSpace) -> Optional[torch.Tensor]:
         if self.write_virtual is None:

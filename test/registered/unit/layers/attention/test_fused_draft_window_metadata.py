@@ -1003,10 +1003,9 @@ class TestPreparedRows(CustomTestCase):
                 self.full_cg_prefill_swa_out_cache_loc = ids.new_zeros(4)
                 self.forward_metadata = fb.DecodeMetadata([], swa_out_cache_loc=ids[:1])
                 self.runner_ids = SimpleNamespace(
-                    write_ids=lambda batch, kind: {
-                        IdSpaceKind.FULL: batch.out_cache_loc,
-                        IdSpaceKind.SLIDING_WINDOW: window_ids,
-                    }[kind]
+                    fill_graph_write_ids=lambda batch, kind, out: out.copy_(
+                        {IdSpaceKind.SLIDING_WINDOW: window_ids}[kind]
+                    )
                 )
                 self.indices_updater_prefill = SimpleNamespace(
                     update=lambda *a, **kw: None

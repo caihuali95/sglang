@@ -1185,11 +1185,11 @@ class TritonAttnBackend(AttentionBackend):
             buffer = self.cuda_graph_window_out_cache_loc[name]
             if n > buffer.shape[0]:
                 continue
-            buffer[n:].zero_()
             if in_capture:
-                buffer[:n].zero_()
+                buffer.zero_()
             else:
-                buffer[:n].copy_(self.runner_ids.write_ids(forward_batch, name))
+                self.runner_ids.fill_graph_write_ids(forward_batch, name, buffer[:n])
+                buffer[n:].zero_()
             views[name] = buffer[:n]
         return views
 
@@ -3437,13 +3437,14 @@ class TritonMultiStepDraftBackend:
                 ]
             call_fn(i, forward_batch)
 
-    def _step_writes(self, forward_batch, step: int):
+    def _step_writes(self, forward_batch, step: int, *, graph_refill: bool = False):
         return draft_step_writes(
             forward_batch,
             step,
             topk=self.topk,
             num_steps=self.speculative_num_steps,
             enabled=self.attn_backends[step].use_sliding_window_kv_pool,
+            graph_refill=graph_refill,
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -3564,7 +3565,7 @@ class TritonMultiStepDraftBackend:
                 # Each captured step writes its window layers through its own
                 # backend's swa buffer: refill it from that step's columns.
                 for i in range(self.speculative_num_steps - 1):
-                    with self._step_writes(forward_batch, i):
+                    with self._step_writes(forward_batch, i, graph_refill=True):
                         self.attn_backends[i]._fill_cuda_graph_window_out_cache_locs(
                             forward_batch
                         )

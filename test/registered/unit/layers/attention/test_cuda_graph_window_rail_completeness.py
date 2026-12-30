@@ -143,6 +143,34 @@ class TestDraftStepWriteColumns(CustomTestCase):
                         )
                     self.assertIs(batch.iteration_cols, cols)
 
+    def test_graph_refill_copies_only_live_columns_and_clears_padding(self):
+        for topk, width in [(2, 3), (1, 5)]:
+            reader, plan, batch, _, expected = self._batch(
+                bs=2, topk=topk, num_steps=3, window_cols=width
+            )
+            buf = torch.full((2 * topk + 3,), -1)
+            for cls in self._backends()[:2]:
+                backend = self._backend(
+                    cls,
+                    [SimpleNamespace(use_sliding_window_kv_pool=True)] * 3,
+                    topk=topk,
+                    num_steps=3,
+                )
+                for step in range(3):
+                    with backend._step_writes(batch, step, graph_refill=True):
+                        buf.fill_(-1)
+                        self.assertIs(
+                            plan.write_ids(
+                                reader,
+                                kind=IdSpaceKind.SLIDING_WINDOW,
+                                cols=batch.iteration_cols,
+                                out=buf,
+                            ),
+                            buf,
+                        )
+                        torch.testing.assert_close(buf[:-3], expected[step])
+                        self.assertEqual(buf[-3:].tolist(), [0, 0, 0])
+
     def test_trtllm_steps_init_from_their_own_columns(self):
         from sglang.srt.layers.attention.trtllm_mha_backend import (
             TRTLLMHAAttnMultiStepDraftBackend,
