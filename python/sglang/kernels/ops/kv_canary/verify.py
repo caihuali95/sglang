@@ -475,6 +475,20 @@ def launch_canary_verify_kernel(
 
 
 @cache_once
+def _jit_canary_checks_module() -> Module:
+    return load_jit(
+        "kv_canary_checks",
+        cuda_files=["kv_canary/canary_verify.cuh"],
+        cuda_wrappers=[
+            (
+                "canary_phase_check_cuda",
+                "canary::canary_phase_check_cuda",
+            ),
+        ],
+    )
+
+
+@cache_once
 def _jit_canary_verify_module(
     check_verify_expected_token: bool,
     check_fingerprint: bool,

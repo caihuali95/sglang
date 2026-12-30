@@ -175,6 +175,30 @@ class TestFutureTensors(CustomTestCase):
         # Failed wait must not re-trigger event.synchronize.
         self.assertEqual(event.synchronize_count, 1)
 
+    def test_status_ring_nonblocking_and_drain_all(self) -> None:
+        stream = create_device_stream(DEFAULT_DEVICE)
+        device_module = torch.get_device_module(DEFAULT_DEVICE)
+        with device_module.stream(stream):
+            source = torch.zeros(2, dtype=torch.int32, device=DEFAULT_DEVICE)
+            status = DelayedHostInts(source, ring_size=4)
+            collected: list[tuple[list[int], object]] = []
+            for idx, val in enumerate((1, 2, 3, 4, 5)):
+                source.fill_(val)
+                collected.extend(status.step_nonblocking(meta=f"m{idx}"))
+            collected.extend(status.drain_all())
+            self.assertEqual(status.drain_all(), [])
+        stream.synchronize()
+        self.assertEqual(
+            collected,
+            [
+                ([1, 1], "m0"),
+                ([2, 2], "m1"),
+                ([3, 3], "m2"),
+                ([4, 4], "m3"),
+                ([5, 5], "m4"),
+            ],
+        )
+
     def test_dict_anchor_picked_from_first_tensor(self) -> None:
         """Verify staging works when the first key is a non-tensor (anchor must scan)."""
         stream = create_device_stream(DEFAULT_DEVICE)

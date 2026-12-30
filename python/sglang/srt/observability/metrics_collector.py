@@ -615,6 +615,43 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             "sglang:num_decode_host_receive_reqs_total",
             "Total requests admitted to receive prefill KV in host memory.",
         )
+        # =================================================================
+        # KV canary bounded-label observability
+        # =================================================================
+        self.kv_canary_tokens_total = Counter(
+            name="sglang:kv_canary_tokens_total",
+            documentation="Total KV canary tokens written, verified, or reused on decode.",
+            labelnames=list(labels.keys()) + ["runner", "kind"],
+        )
+        self.kv_canary_skipped_total = Counter(
+            name="sglang:kv_canary_skipped_total",
+            documentation="Total KV canary skipped steps or dropped diagnostic records.",
+            labelnames=list(labels.keys()) + ["runner", "reason"],
+        )
+        self.kv_canary_prefix_outcomes_total = Counter(
+            name="sglang:kv_canary_prefix_outcomes_total",
+            documentation="Total per-band KV canary CPU prefix verification outcomes.",
+            labelnames=list(labels.keys()) + ["band", "outcome"],
+        )
+        self.kv_canary_prefix_pending_lanes = recent_gauge(
+            "sglang:kv_canary_prefix_pending_lanes",
+            "Current in-flight KV canary prefix lanes pending scheduler consume.",
+        )
+        self.kv_canary_state_checks_total = Counter(
+            name="sglang:kv_canary_state_checks_total",
+            documentation="Total recurrent-state canary submitted attempts and verified/sealed slots by source.",
+            labelnames=list(labels.keys()) + ["source", "kind"],
+        )
+        self.kv_canary_violations_total = Counter(
+            name="sglang:kv_canary_violations_total",
+            documentation="Total KV canary violations detected across GPU slots, prefix checks, and recurrent state.",
+            labelnames=list(labels.keys()) + ["runner", "kind"],
+        )
+        self.kv_canary_pd_admission_total = Counter(
+            name="sglang:kv_canary_pd_admission_total",
+            documentation="Total PD decode admission verification outcomes for canary, checksum, and dual-run agreement.",
+            labelnames=list(labels.keys()) + ["detector", "outcome"],
+        )
         self.num_decode_deferred_kv_release_reqs = recent_gauge(
             "sglang:num_decode_deferred_kv_release_reqs",
             "The number of failed decode requests whose KV allocations are "
@@ -1377,6 +1414,87 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
     def increment_decode_host_receive_reqs(self) -> None:
         self.num_decode_host_receive_reqs.labels(**self.labels).inc(1)
+
+    def _kv_canary_child(
+        self, cache_key: tuple, metric, extra_labels: Optional[dict[str, str]] = None
+    ):
+        cache = getattr(self, "_kv_canary_child_cache", None)
+        if cache is None:
+            cache = {}
+            self._kv_canary_child_cache = cache
+        child = cache.get(cache_key)
+        if child is None:
+            if extra_labels:
+                child = metric.labels(**self.labels, **extra_labels)
+            else:
+                child = metric.labels(**self.labels)
+            cache[cache_key] = child
+        return child
+
+    def increment_kv_canary_tokens(
+        self, *, runner: str, kind: str, count: int = 1
+    ) -> None:
+        if count > 0:
+            self._kv_canary_child(
+                ("tok", runner, kind),
+                self.kv_canary_tokens_total,
+                {"runner": runner, "kind": kind},
+            ).inc(count)
+
+    def increment_kv_canary_skipped(
+        self, *, runner: str, reason: str, count: int = 1
+    ) -> None:
+        if count > 0:
+            self._kv_canary_child(
+                ("skip", runner, reason),
+                self.kv_canary_skipped_total,
+                {"runner": runner, "reason": reason},
+            ).inc(count)
+
+    def increment_kv_canary_prefix_outcome(
+        self, *, band: str, outcome: str, count: int = 1
+    ) -> None:
+        if count > 0:
+            self._kv_canary_child(
+                ("po", band, outcome),
+                self.kv_canary_prefix_outcomes_total,
+                {"band": band, "outcome": outcome},
+            ).inc(count)
+
+    def set_kv_canary_prefix_pending(self, pending_lanes: int) -> None:
+        self._kv_canary_child(("pp",), self.kv_canary_prefix_pending_lanes).set(
+            pending_lanes
+        )
+
+    def increment_kv_canary_state_check(
+        self, *, source: str, kind: str, count: int = 1
+    ) -> None:
+        if count > 0:
+            self._kv_canary_child(
+                ("sc", source, kind),
+                self.kv_canary_state_checks_total,
+                {"source": source, "kind": kind},
+            ).inc(count)
+
+    def increment_kv_canary_violation(
+        self, *, runner: str, kind: str, count: int = 1
+    ) -> None:
+        if count > 0:
+            self._kv_canary_child(
+                ("viol", runner, kind),
+                self.kv_canary_violations_total,
+                {"runner": runner, "kind": kind},
+            ).inc(count)
+
+    def increment_kv_canary_pd_admission(
+        self, *, detector: str, outcome: str, count: int = 1
+    ) -> None:
+        if count > 0:
+            self._kv_canary_child(
+                ("pd", detector, outcome),
+                self.kv_canary_pd_admission_total,
+                {"detector": detector, "outcome": outcome},
+            ).inc(count)
 
     def observe_decode_deferred_kv_release(
         self, duration_seconds: float, outcome: str

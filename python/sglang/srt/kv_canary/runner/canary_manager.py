@@ -27,6 +27,7 @@ from sglang.srt.kv_canary.endpoint import (
     build_endpoints_from_group,
 )
 from sglang.srt.kv_canary.gate import refuse_unsupported_at_serving
+from sglang.srt.kv_canary.metrics import CanaryMetricsSink
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.perturb.manager import PerturbManager
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import stage_history
@@ -92,6 +93,8 @@ class CanaryManager:
         self._last_launch_read_shared_tables_after_forward: bool = False
         self._active_single_forward_manager_index: Optional[int] = None
         self._model_forward_bracket_depth: int = 0
+        self._runner_label: str = runner_label
+        self._metrics_sink: Optional[CanaryMetricsSink] = None
 
         self._bands: tuple[CanaryBand, ...] = tuple(bands)
         self._launch_capacities = launch_capacities
@@ -116,7 +119,7 @@ class CanaryManager:
         # Slot 0 is the ring write index, followed by one enable flag for
         # each inner forward. All producers write these capture-stable views.
         step_status = torch.zeros(1 + num_sfms, dtype=torch.int32, device=device)
-        self._delayed_status = DelayedHostInts(step_status)
+        self._delayed_status = DelayedHostInts(step_status, ring_size=8)
         self._status_indices: tuple[int, ...] = ()
         if is_eagle_draft_decode and config.draft_verify_stride > 1:
             logger.warning(
@@ -169,7 +172,9 @@ class CanaryManager:
             self._swa_divergence_report = None
 
         self._violation_reporter = ViolationReporter(
-            config=config, device_state=self._device_state
+            config=config,
+            device_state=self._device_state,
+            runner_label=runner_label,
         )
         self._sweep_orchestrator = SweepOrchestrator(
             config=config,
@@ -241,6 +246,14 @@ class CanaryManager:
             )
             for index in range(num_sfms)
         )
+
+    def attach_metrics_sink(self, sink: CanaryMetricsSink) -> None:
+        self._metrics_sink = sink
+        self._violation_reporter.attach_metrics_sink(sink)
+        self._stats_logger.attach_metrics_sink(sink)
+        for sfm in self._single_forward_managers:
+            sfm._enable_warner._runner_label = self._runner_label
+            sfm._enable_warner.attach_metrics_sink(sink)
 
     @property
     def num_prefix_bands(self) -> int:
@@ -486,15 +499,22 @@ class CanaryManager:
             self._candidate_width = 0
             self._candidate_ragged_tokens = 0
         self._outer_step_counter += 1
-        self._observe_status(self._delayed_status.step())
-        self._status_indices = tuple(single_forward_indices)
+        for prev, prev_indices in self._delayed_status.step_nonblocking(
+            meta=tuple(single_forward_indices)
+        ):
+            self._observe_status(prev, prev_indices)
         self._health_checker.step()
         self._stats_logger.step()
 
-    def _observe_status(self, previous: list[int] | None) -> None:
+    def _observe_status(
+        self,
+        previous: list[int] | None,
+        indices: tuple[int, ...] | None = None,
+    ) -> None:
         if previous is None:
             return
-        for idx in self._status_indices:
+        use_indices = self._status_indices if indices is None else indices
+        for idx in use_indices:
             self._single_forward_managers[idx].observe_previous_enable(
                 previous[idx + 1]
             )
@@ -502,10 +522,16 @@ class CanaryManager:
             write_index=previous[0], outer_step_counter=self._outer_step_counter
         )
 
+    def drain_delayed_status(self) -> None:
+        for prev, prev_indices in self._delayed_status.drain_all():
+            self._observe_status(prev, prev_indices)
+
     def drain(self) -> None:
         """The last step has no following launch to report its violations."""
-        self._observe_status(self._delayed_status.drain())
+        self.drain_delayed_status()
         self._health_checker.drain()
+        self._stats_logger.drain()
+        self._stats_logger.flush_metrics()
 
     def _compute_canary_info(
         self,

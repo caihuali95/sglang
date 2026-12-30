@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,6 +19,20 @@ from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
 from sglang.test.test_utils import CustomTestCase
+
+
+def make_prefix_req(rid: str, prompt: list[int], *, outputs: list[int] | None = None):
+    return SimpleNamespace(
+        rid=rid,
+        origin_input_ids=array("q", prompt),
+        output_ids=list(outputs or []),
+        finished_len=None,
+        is_retracted=False,
+        retraction_count=0,
+        finished_reason=None,
+        input_embeds=None,
+        canary_prefix=None,
+    )
 
 
 def make_config(

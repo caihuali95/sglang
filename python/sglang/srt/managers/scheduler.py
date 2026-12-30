@@ -785,7 +785,9 @@ class Scheduler(
         self.init_tree_cache()
         self._prefix_checker = None
         self._canary_managers = ()
+        self._canary_metrics_sink = None
         if (c := self.tp_worker.model_runner.canary_manager) is not None:
+            from sglang.srt.kv_canary.metrics import CanaryMetricsSink
             from sglang.srt.kv_canary.prefix import PrefixChecker
 
             drafts = (
@@ -801,9 +803,17 @@ class Scheduler(
                     if runner.canary_manager is not None
                 ),
             )
+            if self.metrics_collector_context.enable_metrics:
+                self._canary_metrics_sink = CanaryMetricsSink(
+                    collector=self.metrics_collector
+                )
+                for mgr in self._canary_managers:
+                    mgr.attach_metrics_sink(self._canary_metrics_sink)
             if self.is_generation:
                 self._prefix_checker = PrefixChecker(
-                    c, (get_parallel().pp_rank, get_parallel().tp_rank)
+                    c,
+                    (get_parallel().pp_rank, get_parallel().tp_rank),
+                    metrics_sink=self._canary_metrics_sink,
                 )
 
         # Init running status
@@ -7179,7 +7189,7 @@ class Scheduler(
                 checker.on_result_ready(
                     batch,
                     batch_result,
-                    async_copy=get_parallel().pp_size > 1,
+                    async_copy=True,
                 )
             if self.uocr_runtime is not None:
                 # Commit the overlap text before the next batch is built from this one.
