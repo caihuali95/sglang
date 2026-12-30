@@ -14,6 +14,7 @@ from sglang.kernels.ops.attention.metadata import get_num_kv_splits_triton
 from sglang.kernels.ops.attention.metadata_hip import (
     get_num_kv_splits_by_length_triton,
 )
+from sglang.kernels.ops.kvcache.paged_rows import row_index
 from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.configs.attention_execution import attention_dcp_size
@@ -619,7 +620,7 @@ class TritonAttnBackend(AttentionBackend):
             return pool.get_v_head_dim(), ()
         # Use start_layer instead of 0 to handle pipeline parallelism.
         # In PP, start_layer may be > 0, so layer 0 isn't in this stage's buffer.
-        return pool.get_value_buffer(pool.start_layer).shape[-1], ()
+        return pool.layer_router.layer(pool.start_layer).value_rows().shape[-1], ()
 
     def _builds_rails_per_window(
         self, model_runner: ModelRunner, kv_indptr_buf: Optional[torch.Tensor]
@@ -1975,7 +1976,7 @@ class TritonAttnBackend(AttentionBackend):
         num_tokens_per_req = self._target_verify_num_tokens_per_req(
             forward_batch.spec_info
         )
-        k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
+        k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv_rows()
         qv = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         ov = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
         if not (
@@ -2084,9 +2085,9 @@ class TritonAttnBackend(AttentionBackend):
                     out_dtype=out_dtype,
                 )
             else:
-                k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
-                k = k_buffer[cache_loc]
-                v = v_buffer[cache_loc]
+                k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv_rows()
+                k = k_buffer[row_index(k_buffer, cache_loc)]
+                v = v_buffer[row_index(v_buffer, cache_loc)]
         elif k is None or v is None:
             raise ValueError("Both k and v should be None or not None")
         else:
@@ -2254,8 +2255,7 @@ class TritonAttnBackend(AttentionBackend):
             q3 = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
             k3 = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
             v3 = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
-            k_buf = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
-            v_buf = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+            k_buf, v_buf = self.kv_layers.read(layer.layer_id).kv_rows()
             if _dsv.can_handle(
                 q3,
                 k3,
@@ -2342,8 +2342,7 @@ class TritonAttnBackend(AttentionBackend):
                 k if self.use_verify_shared_kv else k.contiguous(),
                 v if self.use_verify_shared_kv else v.contiguous(),
                 o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-                self.kv_layers.read(layer.layer_id).key(),
-                self.kv_layers.read(layer.layer_id).value(),
+                *self.kv_layers.read(layer.layer_id).kv_rows(),
                 self.forward_metadata.qo_indptr,
                 kv_indptr,
                 kv_indices,
@@ -2590,7 +2589,7 @@ class TritonAttnBackend(AttentionBackend):
             )
             return compact_k, compact_v, compact_indices, 1, False
         kv_layer = self.kv_layers.read(layer_id)
-        return kv_layer.key(), kv_layer.value(), kv_indices, self.page_size, False
+        return *kv_layer.kv_rows(), kv_indices, self.page_size, False
 
     def _forward_extend_kernel(self, layer, *args, **kwargs):
         if self.dllm_attention is not None:
@@ -2717,8 +2716,7 @@ class TritonAttnBackend(AttentionBackend):
             k_descale = 1.0
             v_descale = 1.0
 
-        k_buffer = self.kv_layers.read(layer.layer_id).key()
-        v_buffer = self.kv_layers.read(layer.layer_id).value()
+        k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv_rows()
 
         current_out = torch.zeros(
             (total_tokens, local_heads, layer.v_head_dim),
@@ -3168,8 +3166,7 @@ class TritonAttnBackend(AttentionBackend):
             self.forward_metadata.attn_lse.fill_(-float("inf"))
             self.decode_attention_fwd(
                 q_for_decode,
-                self.kv_layers.read(layer.layer_id).key(),
-                self.kv_layers.read(layer.layer_id).value(),
+                *self.kv_layers.read(layer.layer_id).kv_rows(),
                 o_for_decode,
                 kv_indptr,
                 kv_indices,
@@ -3253,8 +3250,7 @@ class TritonAttnBackend(AttentionBackend):
 
         self.decode_attention_fwd(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            *self.kv_layers.read(layer.layer_id).kv_rows(),
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
             kv_indptr,
             kv_indices,

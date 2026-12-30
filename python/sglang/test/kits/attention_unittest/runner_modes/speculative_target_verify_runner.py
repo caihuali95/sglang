@@ -392,6 +392,7 @@ def _run_masked_verify(
         actual = run_forward(fixture, batch, inputs)
 
     torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+    return actual
 
 
 def _prepare_spec_verify_batch(
@@ -499,7 +500,7 @@ def run_dense_spec_verify_case(
         dtype=dtype,
         device=device,
     )
-    _run_masked_verify(
+    return _run_masked_verify(
         fixture,
         case,
         topk=topk,
