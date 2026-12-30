@@ -38,7 +38,8 @@ class CanaryPass(IntEnum):
 
 
 class CanaryLaunchTag(IntEnum):
-    """One tag per (pass, band) launch, numbered ``band * len(CanaryPass) + pass``."""
+    """One tag per (pass, band) launch, numbered ``band * len(CanaryPass) + pass``,
+    plus standalone recurrent-state verification."""
 
     HEAD_FULL = 0
     TAIL_FULL = 1
@@ -46,9 +47,12 @@ class CanaryLaunchTag(IntEnum):
     HEAD_SWA = 3
     TAIL_SWA = 4
     SWEEP_SWA = 5
+    STATE_VERIFY = 6
 
     @property
     def canary_pass(self) -> CanaryPass:
+        if self is CanaryLaunchTag.STATE_VERIFY:
+            raise ValueError("STATE_VERIFY is not a KV-band pass tag")
         return CanaryPass(self.value % len(CanaryPass))
 
     @classmethod

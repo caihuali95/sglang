@@ -59,7 +59,21 @@ enum class FailReason : int64_t {
   kWriteRowUnbound = 1LL << 6,
   kVerifyRowUnbound = 1LL << 7,
   kVerifyPageMismatch = 1LL << 8,
+  kStateMissing = 1LL << 9,
+  kStatePrefixMismatch = 1LL << 10,
+  kStateDigestMismatch = 1LL << 11,
+  kStateInvalidSlot = 1LL << 12,
 };
+
+constexpr int kStateCanaryFieldsPerSlot = 2;
+constexpr int kStateCanaryFieldPrefixTag = 0;
+constexpr int kStateCanaryFieldDigest = 1;
+constexpr int kStateCanaryBytes = 16;
+
+// Reserved prefix-tag sentinels: 0 marks an inactive / zero-prefix / log-only
+// unverifiable lane (skipped cleanly), while -1 marks a live lane that requires
+// verification but lacked a valid boundary KV slot (always fails STATE_MISSING).
+constexpr int64_t kStateTagMissingEvidence = -1;
 
 constexpr FailReason operator|(FailReason a, FailReason b) {
   return static_cast<FailReason>(static_cast<int64_t>(a) | static_cast<int64_t>(b));

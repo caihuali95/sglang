@@ -60,6 +60,21 @@ class FailReason(IntFlag):
     WRITE_ROW_UNBOUND = 1 << 6
     VERIFY_ROW_UNBOUND = 1 << 7
     VERIFY_PAGE_MISMATCH = 1 << 8
+    STATE_MISSING = 1 << 9
+    STATE_PREFIX_MISMATCH = 1 << 10
+    STATE_DIGEST_MISMATCH = 1 << 11
+    STATE_INVALID_SLOT = 1 << 12
+
+
+STATE_CANARY_FIELDS_PER_SLOT: Final[int] = 2
+STATE_CANARY_FIELD_PREFIX_TAG: Final[int] = 0
+STATE_CANARY_FIELD_DIGEST: Final[int] = 1
+STATE_CANARY_BYTES: Final[int] = STATE_CANARY_FIELDS_PER_SLOT * 8
+
+# Reserved prefix-tag sentinels: 0 marks an inactive / zero-prefix / log-only
+# unverifiable lane (skipped cleanly), while -1 marks a live lane that requires
+# verification but lacked a valid boundary KV slot (always fails STATE_MISSING).
+STATE_TAG_MISSING_EVIDENCE: Final[int] = -1
 
 
 MAX_REAL_KV_SOURCES: Final[int] = 4

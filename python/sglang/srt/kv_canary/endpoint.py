@@ -195,12 +195,16 @@ class CanaryEndpoint:
 
 
 def is_sweep_tag(tag: CanaryLaunchTag) -> bool:
-    return tag.canary_pass is CanaryPass.SWEEP
+    return (
+        tag is not CanaryLaunchTag.STATE_VERIFY and tag.canary_pass is CanaryPass.SWEEP
+    )
 
 
 def launches_for(endpoint: CanaryEndpoint, band: CanaryBand) -> bool:
     tag = endpoint.kernel_kind
-    return tag is CanaryLaunchTag.of(canary_pass=tag.canary_pass, band=band.kind)
+    return tag is not CanaryLaunchTag.STATE_VERIFY and tag is CanaryLaunchTag.of(
+        canary_pass=tag.canary_pass, band=band.kind
+    )
 
 
 def build_endpoints_from_group(
