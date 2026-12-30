@@ -157,10 +157,8 @@ class _AdmissionWorkspace:
         "enable_pos_assert",
         "term_active_u8",
         "pinned_counts",
-        "pinned_term_hashes",
-        "pinned_term_positions",
-        "dev_term_hashes",
-        "dev_term_positions",
+        "pinned_terms",
+        "dev_terms",
         "counts_event",
     )
 
@@ -180,39 +178,36 @@ class _AdmissionWorkspace:
         self.enable_pos_assert = torch.ones((1,), dtype=torch.int32, device=device)
         self.term_active_u8 = torch.ones((64,), dtype=torch.uint8, device=device)
         self.pinned_counts = torch.empty((3,), dtype=torch.int32, pin_memory=pin)
-        self.pinned_term_hashes = torch.empty((64,), dtype=torch.int64, pin_memory=pin)
-        self.pinned_term_positions = torch.empty(
-            (64,), dtype=torch.int64, pin_memory=pin
-        )
-        self.dev_term_hashes = torch.empty((64,), dtype=torch.int64, device=device)
-        self.dev_term_positions = torch.empty((64,), dtype=torch.int64, device=device)
+        self.pinned_terms = torch.empty(128, dtype=torch.int64, pin_memory=pin)
+        self.dev_terms = torch.empty_like(self.pinned_terms, device=device)
         self.counts_event = torch.cuda.Event() if pin else None
 
     def stage_term_inputs(
-        self, hashes: list[int], positions: list[int]
+        self, hashes: list[int], positions: list[int] | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # The terminal verifier needs adjacent vectors. State verification
+        # needs just the first one. Both callers synchronize before reusing them.
         n = len(hashes)
-        dev = self.dev_term_hashes.device
-        if int(self.dev_term_hashes.numel()) < n:
-            cap = max(n, int(self.dev_term_hashes.numel()) * 2)
-            pin = dev.type == "cuda"
-            self.pinned_term_hashes = torch.empty(
-                (cap,), dtype=torch.int64, pin_memory=pin
+        if positions is not None and len(positions) != n:
+            raise ValueError(
+                "KV canary terminal positions and hashes must have equal length"
             )
-            self.pinned_term_positions = torch.empty(
-                (cap,), dtype=torch.int64, pin_memory=pin
+        width = n if positions is None else 2 * n
+        if width > self.dev_terms.numel():
+            cap = max(width, 2 * self.dev_terms.numel())
+            dev = self.dev_terms.device
+            self.pinned_terms = torch.empty(
+                cap, dtype=torch.int64, pin_memory=dev.type == "cuda"
             )
-            self.dev_term_hashes = torch.empty((cap,), dtype=torch.int64, device=dev)
-            self.dev_term_positions = torch.empty((cap,), dtype=torch.int64, device=dev)
-        h_np = self.pinned_term_hashes.numpy()
-        p_np = self.pinned_term_positions.numpy()
-        h_np[:n] = hashes
-        p_np[:n] = positions
-        d_h = self.dev_term_hashes[:n]
-        d_p = self.dev_term_positions[:n]
-        d_h.copy_(self.pinned_term_hashes[:n], non_blocking=True)
-        d_p.copy_(self.pinned_term_positions[:n], non_blocking=True)
-        return d_h, d_p
+            self.dev_terms = torch.empty_like(self.pinned_terms, device=dev)
+        host = self.pinned_terms[:width]
+        values = host.numpy()
+        values[:n] = hashes
+        if positions is not None:
+            values[n:] = positions
+        out = self.dev_terms[:width]
+        out.copy_(host, non_blocking=True)
+        return out[:n], out[n:]
 
     def read_counts(self) -> tuple[int, int, int]:
         if self.counts_event is not None:
@@ -443,45 +438,145 @@ def _collect_band_span_tensors(
     )
 
 
+def _can_prepare_uniform_rows(band: CanaryBand) -> bool:
+    return (
+        band.kind is PoolKind.FULL
+        and band.swa_index_lut is None
+        and band.labels.is_cuda
+        and torch.version.hip is None
+    )
+
+
+def warmup_pd_admission(managers) -> None:
+    """Compile the decode admission kernel before the first real transfer."""
+    bands = (band for mgr in managers for band in mgr._bands)
+    band = next((b for b in bands if _can_prepare_uniform_rows(b)), None)
+    if band is None:
+        return
+
+    from sglang.kernels.ops.kv_canary.plan.admission import prepare_admission_rows
+
+    # All bands on this worker use the same int64 signature.
+    # Use isolated scratch, never a live slot, label or counter.
+    device = band.labels.device
+    counts = torch.zeros(1, dtype=torch.int32, device=device)
+    prepare_admission_rows(
+        torch.ones((1, 1), dtype=torch.int64, device=device),
+        start=0,
+        width=1,
+        first=1,
+        limit=2,
+        counts=counts,
+        num_valid=torch.empty_like(counts),
+    )
+
+
+def _try_prepare_uniform_rows(
+    entries: Sequence[_BandAdmissionEntry],
+    band: CanaryBand,
+    translate_fn: Optional[Callable[[torch.Tensor], torch.Tensor]],
+    batch: _BandSpanBatch,
+    ws: _AdmissionWorkspace,
+    limit: int,
+) -> Optional[tuple[torch.Tensor, ...]]:
+    """Stage one full-band span per request, including singleton admissions."""
+    if not _can_prepare_uniform_rows(band) or any(
+        e.expected_hash is None for e in entries
+    ):
+        return None
+
+    def spans(e):
+        return resolve_retained_spans(
+            seq_len=e.seq_len, cache_protected_len=e.cache_protected, band=band
+        )
+
+    first = spans(entries[0])
+    if len(first) != 1 or any(spans(e) != first for e in entries[1:]):
+        return None
+    span = first[0]
+    if any(entry.seq_len != span.end for entry in entries):
+        return None
+    width = span.end - span.start
+    begin = span.prev_pos if span.prev_pos is not None else span.start
+    slices = [e.req_row[begin : span.end] for e in entries]
+    if any(row.numel() != span.end - begin for row in slices):
+        raise ValueError("KV canary admission span exceeds request row")
+    ids = slices[0] if len(slices) == 1 else torch.stack(slices).view(-1)
+    ids = ids.to(device=band.labels.device, dtype=torch.int64)
+    if translate_fn is not None:
+        ids = translate_fn(ids).to(device=band.labels.device, dtype=torch.int64)
+
+    from sglang.kernels.ops.kv_canary.plan.admission import prepare_admission_rows
+
+    for i, entry in enumerate(entries):
+        batch.span_ranges.append((entry.req_idx, i * width, (i + 1) * width))
+        batch.term_ranges.append((entry.req_idx, i, i + 1))
+        batch.term_positions.append(span.end - 1)
+        batch.term_hashes.append(to_signed_int64(entry.expected_hash))
+    return prepare_admission_rows(
+        ids.contiguous().view(len(entries), span.end - begin),
+        start=span.start,
+        width=width,
+        first=band.first_slot,
+        limit=limit,
+        counts=ws.counts_buf,
+        num_valid=ws.num_valid,
+    )
+
+
 def _run_band_verify_launch(
     *,
+    entries: Sequence[_BandAdmissionEntry],
+    batch: _BandSpanBatch,
     band: CanaryBand,
-    span_slots: list[torch.Tensor],
-    span_positions: list[torch.Tensor],
-    span_prevs: list[torch.Tensor],
-    term_slots_list: list[torch.Tensor],
-    term_positions_list: list[int],
-    term_hashes_list: list[int],
     real_kv_hash_mode: RealKvHashMode,
-) -> _BandLaunchOutcome:
-    device = band.labels.device
+    swa_window_size: int,
+    sink_tokens: int,
+    translate_fn: Optional[Callable[[torch.Tensor], torch.Tensor]],
+) -> Optional[_BandLaunchOutcome]:
     label_rows = as_label_rows(band.labels)
     num_label_slots = int(label_rows.shape[0]) * int(label_rows.shape[1])
-
-    verify_slots = (
-        span_slots[0].contiguous()
-        if len(span_slots) == 1
-        else torch.cat(span_slots, dim=0).contiguous()
-    )
-    verify_positions = (
-        span_positions[0].contiguous()
-        if len(span_positions) == 1
-        else torch.cat(span_positions, dim=0).contiguous()
-    )
-    verify_prevs = (
-        span_prevs[0].contiguous()
-        if len(span_prevs) == 1
-        else torch.cat(span_prevs, dim=0).contiguous()
-    )
-    n = int(verify_slots.numel())
-
-    # Check unbound / out-of-range slots on device before launching kernels.
-    unbound_mask = (verify_slots < band.first_slot) | (verify_slots >= num_label_slots)
-
-    ws = _get_admission_workspace(device)
+    ws = _get_admission_workspace(band.labels.device)
     ws.counts_buf.zero_()
-    torch.sum(unbound_mask, dim=0, dtype=torch.int32, out=ws.counts_buf[0])
-    ws.num_valid.fill_(n)
+    prepared = _try_prepare_uniform_rows(
+        entries, band, translate_fn, batch, ws, num_label_slots
+    )
+    if prepared is not None:
+        verify_slots, verify_positions, verify_prevs, term_slots, unbound_mask = (
+            prepared
+        )
+    else:
+        # Disjoint windows, ragged batches and missing expectations need
+        # separate retained spans and possibly fewer terminals than requests.
+        for entry in entries:
+            batch.append(
+                entry,
+                band=band,
+                swa_window_size=swa_window_size,
+                sink_tokens=sink_tokens,
+                translate_fn=translate_fn,
+            )
+        if not batch.span_slots:
+            return None
+
+        def flatten(parts):
+            return parts[0].contiguous() if len(parts) == 1 else torch.cat(parts)
+
+        verify_slots = flatten(batch.span_slots)
+        verify_positions = flatten(batch.span_positions)
+        verify_prevs = flatten(batch.span_prevs)
+        unbound_mask = (verify_slots < band.first_slot) | (
+            verify_slots >= num_label_slots
+        )
+        torch.sum(unbound_mask, dim=0, dtype=torch.int32, out=ws.counts_buf[0])
+        ws.num_valid.fill_(verify_slots.numel())
+        term_slots = None
+        if batch.term_slots:
+            terms = flatten(batch.term_slots)
+            term_slots = torch.where(
+                (terms >= band.first_slot) & (terms < num_label_slots), terms, 0
+            )
+
     scratch_vidx = ws.counts_buf[1:2]
     term_vidx = ws.counts_buf[2:3]
 
@@ -519,31 +614,18 @@ def _run_band_verify_launch(
         check_fingerprint=real_kv_hash_mode is not RealKvHashMode.NONE,
     )
 
-    term_slots: Optional[torch.Tensor] = None
-    if term_slots_list:
-        term_slots = (
-            term_slots_list[0].contiguous()
-            if len(term_slots_list) == 1
-            else torch.cat(term_slots_list, dim=0).contiguous()
-        )
-        # Clamp unbound terminal slots to 0 so the terminal kernel does not OOB;
-        # unbound_count already flags them below.
-        safe_term_slots = torch.where(
-            (term_slots >= band.first_slot) & (term_slots < num_label_slots),
-            term_slots,
-            0,
-        )
+    if term_slots is not None:
         exp_hashes_dev, term_pos_dev = ws.stage_term_inputs(
-            term_hashes_list, term_positions_list
+            batch.term_hashes, batch.term_positions
         )
         launch_canary_verify_terminal_hashes_kernel(
             draft_canary_buf=band.labels,
-            draft_last_slots=safe_term_slots,
+            draft_last_slots=term_slots,
             target_canary_buf=None,
             target_last_slots=None,
             expected_hashes=exp_hashes_dev,
             positions=term_pos_dev,
-            active_mask=ws.get_term_active(len(term_positions_list)),
+            active_mask=ws.get_term_active(len(batch.term_positions)),
             violation_ring=ws.term_ring,
             violation_write_index=term_vidx,
             slot_run_counter=ws.scratch_slots,
@@ -561,7 +643,7 @@ def _run_band_verify_launch(
         verify_slots=verify_slots,
         verify_positions=verify_positions,
         term_slots=term_slots,
-        term_positions=list(term_positions_list),
+        term_positions=batch.term_positions,
         scratch_ring=out_scratch_ring,
         term_ring=out_term_ring,
         num_label_slots=num_label_slots,
@@ -595,38 +677,26 @@ def verify_band_at_admission(
     - Performs one compact result readback on the clean path. Never mutates
       labels or persistent manager violation rings.
     """
-    (
-        span_slots,
-        span_positions,
-        span_prevs,
-        term_slots_list,
-        term_positions_list,
-        term_hashes_list,
-    ) = _collect_band_span_tensors(
+    entry = _BandAdmissionEntry(
+        req_idx=0,
         req=req,
         req_row=req_row,
-        band=band,
         seq_len=seq_len,
-        cache_protected_len=cache_protected_len,
-        expected_terminal_hash=expected_terminal_hash,
-        swa_window_size=swa_window_size,
+        cache_protected=cache_protected_len,
+        expected_hash=expected_terminal_hash,
         evicted_seqlen=evicted_seqlen,
+    )
+    outcome = _run_band_verify_launch(
+        entries=(entry,),
+        batch=_BandSpanBatch(),
+        band=band,
+        real_kv_hash_mode=real_kv_hash_mode,
+        swa_window_size=swa_window_size,
         sink_tokens=sink_tokens,
         translate_fn=translate_fn,
     )
-    if not span_slots:
+    if outcome is None:
         return None
-
-    outcome = _run_band_verify_launch(
-        band=band,
-        span_slots=span_slots,
-        span_positions=span_positions,
-        span_prevs=span_prevs,
-        term_slots_list=term_slots_list,
-        term_positions_list=term_positions_list,
-        term_hashes_list=term_hashes_list,
-        real_kv_hash_mode=real_kv_hash_mode,
-    )
     if outcome.n_unbound > 0:
         bad_idx = int(torch.nonzero(outcome.unbound_mask, as_tuple=False)[0].item())
         bad_slot = int(outcome.verify_slots[bad_idx].item())
@@ -827,27 +897,17 @@ def _verify_band_batch_at_admission(
         return {e.req_idx: err} if err is not None else {}
 
     batch = _BandSpanBatch()
-    for entry in entries:
-        batch.append(
-            entry,
-            band=band,
-            swa_window_size=swa_window_size,
-            sink_tokens=sink_tokens,
-            translate_fn=translate_fn,
-        )
-    if not batch.span_slots:
-        return {}
-
     outcome = _run_band_verify_launch(
+        entries=entries,
+        batch=batch,
         band=band,
-        span_slots=batch.span_slots,
-        span_positions=batch.span_positions,
-        span_prevs=batch.span_prevs,
-        term_slots_list=batch.term_slots,
-        term_positions_list=batch.term_positions,
-        term_hashes_list=batch.term_hashes,
         real_kv_hash_mode=real_kv_hash_mode,
+        swa_window_size=swa_window_size,
+        sink_tokens=sink_tokens,
+        translate_fn=translate_fn,
     )
+    if outcome is None:
+        return {}
     if outcome.n_unbound == 0 and outcome.vcount == 0 and outcome.term_vcount == 0:
         return {}
 
@@ -1113,9 +1173,7 @@ def evaluate_pd_canary_admission(
 
         if state_items:
             ws_state = _get_admission_workspace(state_mgr.device)
-            tags_dev, _ = ws_state.stage_term_inputs(
-                [tag for _, _, tag in state_items], [0] * len(state_items)
-            )
+            tags_dev, _ = ws_state.stage_term_inputs([tag for _, _, tag in state_items])
             slots = (
                 state_items[0][1]
                 if len(state_items) == 1
