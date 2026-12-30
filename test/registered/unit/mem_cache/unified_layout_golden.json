@@ -1,5 +1,5 @@
 {
- "source": "test/manual/mem_cache/gen_unified_layout_golden.py at 5c433840ff + UnitLayout",
+ "source": "test/manual/mem_cache/gen_unified_layout_golden.py at 922246f7ea + replicated MHA fixture",
  "layouts": {
   "swa_p1": {
    "chain": [["window_32", "up"], ["full", "down"]],
@@ -5313,6 +5313,80 @@
     "full": 128
    },
    "drafts": [{"kv": {"layers": {"0": {"sub_pool": "full", "index": 0, "key": [96, [192, 1, 24], [128, 24, 1], "torch.float8_e4m3fn"], "value": [96, [192, 1, 16], [128, 24, 1], "torch.float8_e4m3fn"]}}, "views": {"full": {"layer_ids": [0], "token_replicas": 1, "head_num": 1, "head_dim": 24, "dtype": "torch.float8_e4m3fn"}}}, "pool": {"routed": true, "head_num": 1, "head_dim": 24}, "ids": {"is_fused_draft": true, "full": {"token_replicas": 1, "write": [14, 15, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 112, 113], "read_v2p": [0, 5, 3, 7, -1, -1, -1, -1]}}}]
+  },
+  "replicas2_two_mha_layers": {
+   "chain": [["full", "down"]],
+   "bands": {
+    "full": [384, 16, "down", true, false]
+   },
+   "sink_bytes": 6144,
+   "target": {
+    "layers": {
+     "0": {
+      "sub_pool": "full",
+      "index": 0,
+      "key": [0, [144, 2, 16], [192, 16, 1], "torch.bfloat16"],
+      "value": [64, [144, 2, 16], [192, 16, 1], "torch.bfloat16"]
+     },
+     "1": {
+      "sub_pool": "full",
+      "index": 1,
+      "key": [192, [144, 2, 16], [192, 16, 1], "torch.bfloat16"],
+      "value": [256, [144, 2, 16], [192, 16, 1], "torch.bfloat16"]
+     }
+    },
+    "views": {
+     "full": {
+      "layer_ids": [0, 1],
+      "token_replicas": 1,
+      "head_num": 2,
+      "head_dim": 16,
+      "dtype": "torch.bfloat16"
+     }
+    }
+   },
+   "pd": {
+    "kv": {
+     "ptrs": [0],
+     "lens": [55296],
+     "item_lens": [6144],
+     "dim_per_tensor": [],
+     "conv_shard_groups": [],
+     "slice_outer_counts": [],
+     "layer_ids": [],
+     "kv_layout": "page_major"
+    },
+    "entries": []
+   },
+   "host": {
+    "full": ["envelope", [9, 6144]]
+   },
+   "storage_format_tag": "declared-9a819255b8d8db85ee444d76",
+   "unit_layouts": {
+    "full": {
+     "strategy": "replicated",
+     "page_size": 16,
+     "page_bytes": 6144,
+     "types": [{"part": "kv", "family": "k", "layer_ids": [0, 1], "layer_offsets": [0, 192], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "v", "layer_ids": [0, 1], "layer_offsets": [64, 256], "row_stride": 384, "rows_per_page": 16, "row_shape": [2, 16], "dtype": "torch.bfloat16"}, {"part": "kv", "family": "k", "layer_ids": [0], "layer_offsets": [128], "row_stride": 192, "rows_per_page": 32, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}, {"part": "kv", "family": "v", "layer_ids": [0], "layer_offsets": [160], "row_stride": 192, "rows_per_page": 32, "row_shape": [2, 8], "dtype": "torch.bfloat16", "owner": "draft.0"}]
+    }
+   },
+   "layout_identity": "2c19d48994793d7c0f32d288",
+   "placement": {
+    "regions": {
+     "full": 1
+    },
+    "runners": [{"full": [0, 1]}],
+    "new_bands": {
+
+    },
+    "hosted": {
+
+    }
+   },
+   "fused_entry_bytes": {
+    "full": 384
+   },
+   "drafts": [{"kv": {"layers": {"0": {"sub_pool": "full", "index": 0, "key": [128, [288, 2, 8], [96, 8, 1], "torch.bfloat16"], "value": [160, [288, 2, 8], [96, 8, 1], "torch.bfloat16"]}}, "views": {"full": {"layer_ids": [0], "token_replicas": 2, "head_num": 2, "head_dim": 8, "dtype": "torch.bfloat16"}}}, "pool": {"routed": false, "head_num": 2, "head_dim": 8}, "ids": {"is_fused_draft": true, "full": {"token_replicas": 2, "write": [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177], "read_v2p": [0, 0, 10, 11, 6, 7, 14, 15]}}}]
   },
   "replicas2_mha_host": {
    "chain": [["mamba", "up"], ["full", "down"]],
