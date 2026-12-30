@@ -13,6 +13,7 @@ import torch
 from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.kv.decl import (
+    STATE_PART,
     DraftPartDecl,
     StateGeometry,
     StateReplay,
@@ -20,6 +21,7 @@ from sglang.srt.mem_cache.kv.decl import (
 )
 from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions, SubPoolSpec
 from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+from sglang.srt.mem_cache.kv.layout.unit import SLOTS, UnitLayout
 from sglang.srt.mem_cache.layout.token_major import (
     align_entry_bytes,
     align_part_offset,
@@ -210,6 +212,23 @@ class MambaSubPoolSpec(SubPoolSpec):
 
     def get_dtype(self) -> torch.dtype:
         return self.conv_dtype  # representative state dtype; matches MambaPool.dtype
+
+    def unit_layout(self, *, page_size: int) -> UnitLayout:
+        """One slot: the state's parts, then a fused draft's state block. A
+        band without target layers holds no target rows."""
+        assert page_size == 1, "a state sub-pool's unit is one slot"
+        entry = self.entry_bytes()
+        types = ()
+        if self.layer_num:
+            types = self.entry_layout().unit_types(part=STATE_PART, entry_bytes=entry)
+        if self.draft_part is not None:
+            types += self.draft_entry_layout().unit_types(
+                part=STATE_PART,
+                entry_bytes=entry,
+                offset=self.draft_offset_in_entry(),
+                owner="draft",
+            )
+        return UnitLayout(strategy=SLOTS, page_size=1, page_bytes=entry, types=types)
 
     def part_views(self, arena):
         views = self.entry_layout().views(

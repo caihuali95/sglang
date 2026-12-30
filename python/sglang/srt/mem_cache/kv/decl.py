@@ -551,6 +551,7 @@ def with_state_ple(
 KV_PART = "kv"
 # A sparse-attention indexer's keys, beside a layer's KV in the same sub-pool.
 INDEX_K_PART = "index_k"
+INDEX_K_SCALE = "index_k_scale"
 # A request's recurrent state, one slot per request, in the state sub-pool.
 STATE_PART = "state"
 
