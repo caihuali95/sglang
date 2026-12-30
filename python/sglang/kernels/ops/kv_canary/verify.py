@@ -481,10 +481,88 @@ def _jit_canary_checks_module() -> Module:
         cuda_files=["kv_canary/canary_verify.cuh"],
         cuda_wrappers=[
             (
+                "canary_verify_terminal_hashes_cuda",
+                "canary::canary_verify_terminal_hashes_cuda",
+            ),
+            (
                 "canary_phase_check_cuda",
                 "canary::canary_phase_check_cuda",
             ),
         ],
+    )
+
+
+def launch_canary_verify_terminal_hashes_kernel(
+    *,
+    draft_canary_buf: torch.Tensor,
+    draft_last_slots: torch.Tensor,
+    positions: torch.Tensor,
+    active_mask: torch.Tensor,
+    kernel_kind: CanaryLaunchTag,
+    violation_ring: torch.Tensor,
+    violation_write_index: torch.Tensor,
+    slot_run_counter: torch.Tensor,
+    expected_hashes: torch.Tensor | None = None,
+    target_canary_buf: torch.Tensor | None = None,
+    target_last_slots: torch.Tensor | None = None,
+) -> None:
+    """Verify each active lane's final committed draft row hash H(0..P-1)
+    against target's FULL-band terminal hash or an explicit expected hash.
+
+    Closes the final-token and equal-length whole-prefix-swap boundary for
+    offset-0 injected drafts without a second token-history table."""
+    if draft_last_slots.numel() == 0:
+        return
+    if draft_canary_buf.device.type != "cuda":
+        from sglang.kernels.ops.kv_canary.verify_ref import (
+            launch_canary_verify_terminal_hashes_torch_reference,
+        )
+
+        launch_canary_verify_terminal_hashes_torch_reference(
+            draft_canary_buf=draft_canary_buf,
+            draft_last_slots=draft_last_slots,
+            positions=positions,
+            active_mask=active_mask,
+            kernel_kind=kernel_kind,
+            violation_ring=violation_ring,
+            violation_write_index=violation_write_index,
+            slot_run_counter=slot_run_counter,
+            expected_hashes=expected_hashes,
+            target_canary_buf=target_canary_buf,
+            target_last_slots=target_last_slots,
+        )
+        return
+
+    draft_rows = as_label_rows(draft_canary_buf)
+    target_rows = (
+        as_label_rows(target_canary_buf) if target_canary_buf is not None else None
+    )
+    _assert_contiguous(draft_last_slots, "draft_last_slots")
+    _assert_contiguous(positions, "positions")
+    active_u8 = active_mask.to(
+        device=draft_canary_buf.device, dtype=torch.uint8
+    ).contiguous()
+    if target_last_slots is not None:
+        _assert_contiguous(target_last_slots, "target_last_slots")
+    if expected_hashes is not None:
+        _assert_contiguous(expected_hashes, "expected_hashes")
+    _assert_contiguous(violation_ring, "violation_ring")
+    _assert_contiguous(violation_write_index, "violation_write_index")
+    _assert_contiguous(slot_run_counter, "slot_run_counter")
+
+    module = _jit_canary_checks_module()
+    module.canary_verify_terminal_hashes_cuda(
+        draft_rows,
+        draft_last_slots,
+        positions,
+        active_u8,
+        expected_hashes,
+        target_rows,
+        target_last_slots,
+        int(kernel_kind),
+        violation_ring,
+        violation_write_index,
+        slot_run_counter,
     )
 
 

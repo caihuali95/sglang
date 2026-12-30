@@ -198,6 +198,33 @@ def run_mock_model_bench_server_traffic(
             kill_process_tree(process.pid)
 
 
+_CANARY_VERIFY_TOKENS_RE = None
+
+
+def assert_cached_reads_verified_in_log(log_text: str) -> int:
+    """Require positive evidence of cached-row verification (verify_tokens > 0).
+
+    A writes-only log with ``protected_tokens > 0`` and ``verify_tokens == 0``
+    must fail this check.
+    """
+    import re
+
+    global _CANARY_VERIFY_TOKENS_RE
+    if _CANARY_VERIFY_TOKENS_RE is None:
+        _CANARY_VERIFY_TOKENS_RE = re.compile(
+            r"\[canary\] runner=target step=\d+ protected_tokens=\d+ "
+            r"verify_tokens=(\d+) write_tokens=\d+"
+        )
+    assert_no_violation_in_log(log_text)
+    counts = [int(m) for m in _CANARY_VERIFY_TOKENS_RE.findall(log_text)]
+    if not counts or max(counts) <= 0:
+        raise AssertionError(
+            "Expected positive cached-read verification (verify_tokens > 0) "
+            f"for runner=target; observed counts={counts}.\n{log_text[-2000:]}"
+        )
+    return max(counts)
+
+
 def _assert_mock_model_bench_succeeded(
     *,
     bench_result: MockModelBenchResult,

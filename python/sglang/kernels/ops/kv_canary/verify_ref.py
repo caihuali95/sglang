@@ -396,3 +396,135 @@ def _splitmix64_fold_bytes_scalar(*, raw_bytes: list[int]) -> int:
     for k in range(1, 8):
         acc = splitmix64(acc ^ lanes[k])
     return acc
+
+
+def launch_canary_verify_terminal_hashes_torch_reference(
+    *,
+    draft_canary_buf: torch.Tensor,
+    draft_last_slots: torch.Tensor,
+    positions: torch.Tensor,
+    active_mask: torch.Tensor,
+    kernel_kind: int,
+    violation_ring: torch.Tensor,
+    violation_write_index: torch.Tensor,
+    slot_run_counter: torch.Tensor,
+    expected_hashes: torch.Tensor | None = None,
+    target_canary_buf: torch.Tensor | None = None,
+    target_last_slots: torch.Tensor | None = None,
+) -> None:
+    """CPU/Torch reference matching ``canary_verify_terminal_hashes_kernel``."""
+    n = int(draft_last_slots.numel())
+    if n <= 0:
+        return
+
+    draft_rows = label_rows_on_host(draft_canary_buf)
+    num_draft_slots = num_label_rows(draft_canary_buf)
+    use_target = target_canary_buf is not None
+    target_rows = label_rows_on_host(target_canary_buf) if use_target else None
+    num_target_slots = num_label_rows(target_canary_buf) if use_target else 0
+
+    d_slots = draft_last_slots.detach().to("cpu", dtype=torch.int64).tolist()
+    pos_list = positions.detach().to("cpu", dtype=torch.int64).tolist()
+    active_list = active_mask.detach().to("cpu", dtype=torch.uint8).tolist()
+    t_slots = (
+        target_last_slots.detach().to("cpu", dtype=torch.int64).tolist()
+        if target_last_slots is not None
+        else None
+    )
+    exp_list = (
+        expected_hashes.detach().to("cpu", dtype=torch.int64).tolist()
+        if expected_hashes is not None
+        else None
+    )
+
+    ring_cap = int(violation_ring.shape[0])
+    ring_cpu = violation_ring.detach().to("cpu", dtype=torch.int64)
+    widx = int(violation_write_index.detach().to("cpu").item())
+    ran = 0
+
+    def _record(
+        slot_idx: int,
+        pos: int,
+        stored_tok: int,
+        actual_hash: int,
+        expected_hash: int,
+        fail_bits: int,
+    ) -> None:
+        nonlocal widx
+        seq = widx
+        widx += 1
+        if seq < ring_cap:
+            ring_cpu[seq, consts.VIOLATION_FIELD_KERNEL_KIND] = int(kernel_kind)
+            ring_cpu[seq, consts.VIOLATION_FIELD_SLOT_IDX] = slot_idx
+            ring_cpu[seq, consts.VIOLATION_FIELD_POSITION] = pos
+            ring_cpu[seq, consts.VIOLATION_FIELD_STORED_TOKEN] = stored_tok
+            ring_cpu[seq, consts.VIOLATION_FIELD_EXPECTED_TOKEN] = -1
+            ring_cpu[seq, consts.VIOLATION_FIELD_STORED_CHAIN_HASH] = to_signed_int64(
+                actual_hash
+            )
+            ring_cpu[seq, consts.VIOLATION_FIELD_EXPECTED_AUX] = to_signed_int64(
+                expected_hash
+            )
+            ring_cpu[seq, consts.VIOLATION_FIELD_FAIL_REASON_BITS] = fail_bits
+
+    for b in range(n):
+        if not active_list[b]:
+            continue
+        slot = int(d_slots[b])
+        pos = int(pos_list[b])
+
+        if use_target:
+            assert target_rows is not None and t_slots is not None
+            t_slot = int(t_slots[b])
+            if t_slot <= 0 or t_slot >= num_target_slots:
+                _record(
+                    slot,
+                    pos,
+                    -1,
+                    0,
+                    0,
+                    int(consts.FailReason.VERIFY_ROW_UNBOUND),
+                )
+                continue
+            t_tok = int(target_rows[t_slot, consts.CANARY_FIELD_TOKEN].item())
+            t_pos = int(target_rows[t_slot, consts.CANARY_FIELD_POSITION].item())
+            t_prev = (
+                int(target_rows[t_slot, consts.CANARY_FIELD_PREV_HASH].item())
+                & U64_MASK
+            )
+            expected = canary_chain_extend_hash(t_prev, t_tok, t_pos)
+        else:
+            assert exp_list is not None
+            expected = int(exp_list[b]) & U64_MASK
+
+        if slot <= 0 or slot >= num_draft_slots:
+            _record(
+                slot,
+                pos,
+                -1,
+                0,
+                expected,
+                int(consts.FailReason.VERIFY_ROW_UNBOUND),
+            )
+            continue
+
+        stored_tok = int(draft_rows[slot, consts.CANARY_FIELD_TOKEN].item())
+        stored_pos = int(draft_rows[slot, consts.CANARY_FIELD_POSITION].item())
+        stored_prev = (
+            int(draft_rows[slot, consts.CANARY_FIELD_PREV_HASH].item()) & U64_MASK
+        )
+        actual = canary_chain_extend_hash(stored_prev, stored_tok, stored_pos)
+
+        fail = 0
+        if stored_pos != pos:
+            fail |= int(consts.FailReason.VERIFY_POSITION_MISMATCH)
+        if actual != expected:
+            fail |= int(consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH)
+        ran += 1
+        if fail != 0:
+            _record(slot, pos, stored_tok, actual, expected, fail)
+
+    violation_ring.copy_(ring_cpu.to(device=violation_ring.device))
+    violation_write_index.fill_(widx)
+    if ran > 0:
+        slot_run_counter.add_(ran)

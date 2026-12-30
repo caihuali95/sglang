@@ -389,6 +389,159 @@ struct CanaryVerifyKernel {
   }
 };
 
+struct TerminalHashVerifyParams {
+  LabelRows draft_labels;
+  int64_t num_draft_slots;
+  LabelRows target_labels;
+  int64_t num_target_slots;
+  bool use_target_labels;
+  const int64_t* draft_last_slots;
+  const int64_t* target_last_slots;
+  const int64_t* expected_hashes;
+  const int64_t* positions;
+  const uint8_t* active_mask;
+  int32_t num_lanes;
+  ViolationSink violation_sink;
+  int64_t* slot_run_counter;
+};
+
+__global__ void canary_verify_terminal_hashes_kernel(const TerminalHashVerifyParams __grid_constant__ p) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (b >= p.num_lanes || (p.active_mask != nullptr && p.active_mask[b] == 0)) {
+    return;
+  }
+  const int64_t slot = p.draft_last_slots[b];
+  const int64_t pos = p.positions[b];
+
+  uint64_t expected = 0ULL;
+  if (p.use_target_labels) {
+    const int64_t t_slot = p.target_last_slots[b];
+    if (t_slot <= 0 || t_slot >= p.num_target_slots) {
+      record_violation(
+          p.violation_sink,
+          ViolationRow{
+              /* slot_idx = */ slot,
+              /* position = */ pos,
+              /* stored_token = */ -1,
+              /* expected_token = */ -1,
+              /* stored_chain_hash = */ 0,
+              /* expected_aux = */ 0,
+              /* fail_reason_bits = */ static_cast<int64_t>(FailReason::kVerifyRowUnbound),
+          });
+      return;
+    }
+    expected = compute_slot_hash(p.target_labels, t_slot);
+  } else {
+    expected = static_cast<uint64_t>(p.expected_hashes[b]);
+  }
+
+  if (slot <= 0 || slot >= p.num_draft_slots) {
+    record_violation(
+        p.violation_sink,
+        ViolationRow{
+            /* slot_idx = */ slot,
+            /* position = */ pos,
+            /* stored_token = */ -1,
+            /* expected_token = */ -1,
+            /* stored_chain_hash = */ 0,
+            /* expected_aux = */ static_cast<int64_t>(expected),
+            /* fail_reason_bits = */ static_cast<int64_t>(FailReason::kVerifyRowUnbound),
+        });
+    return;
+  }
+
+  const int64_t* row = label_row(p.draft_labels, slot);
+  const int64_t stored_tok = row[kCanaryFieldToken];
+  const int64_t stored_pos = row[kCanaryFieldPosition];
+  const uint64_t actual = compute_slot_hash(p.draft_labels, slot);
+
+  FailReason fail{};
+  if (stored_pos != pos) {
+    fail |= FailReason::kVerifyPositionMismatch;
+  }
+  if (actual != expected) {
+    fail |= FailReason::kVerifyChainHashMismatch;
+  }
+  if (p.slot_run_counter != nullptr) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(p.slot_run_counter), 1ULL);
+  }
+  if (static_cast<int64_t>(fail) != 0) {
+    record_violation(
+        p.violation_sink,
+        ViolationRow{
+            /* slot_idx = */ slot,
+            /* position = */ pos,
+            /* stored_token = */ stored_tok,
+            /* expected_token = */ -1,
+            /* stored_chain_hash = */ static_cast<int64_t>(actual),
+            /* expected_aux = */ static_cast<int64_t>(expected),
+            /* fail_reason_bits = */ static_cast<int64_t>(fail),
+        });
+  }
+}
+
+inline void canary_verify_terminal_hashes_cuda(
+    tvm::ffi::TensorView draft_canary_buf,
+    tvm::ffi::TensorView draft_last_slots,
+    tvm::ffi::TensorView positions,
+    tvm::ffi::TensorView active_mask,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> expected_hashes,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> target_canary_buf,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> target_last_slots,
+    int64_t kernel_kind,
+    tvm::ffi::TensorView violation_ring,
+    tvm::ffi::TensorView violation_write_index,
+    tvm::ffi::TensorView slot_run_counter) {
+  using namespace host;
+
+  SymbolicSize num_lanes = {"num_lanes"};
+  SymbolicSize ring_cap = {"ring_cap"};
+  SymbolicDevice device_;
+  device_.set_options<kDLGPU>();
+
+  TensorMatcher({num_lanes}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(draft_last_slots);
+  TensorMatcher({num_lanes}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(positions);
+  TensorMatcher({num_lanes}).with_dtype<uint8_t>().with_device<kDLGPU>(device_).verify(active_mask);
+  TensorMatcher({ring_cap, kViolationFields}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(violation_ring);
+  TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(violation_write_index);
+  TensorMatcher({1}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(slot_run_counter);
+
+  const int32_t n = static_cast<int32_t>(num_lanes.unwrap());
+  if (n <= 0) {
+    return;
+  }
+
+  TerminalHashVerifyParams p{};
+  p.draft_labels = match_label_rows(draft_canary_buf, device_);
+  p.num_draft_slots = static_cast<int64_t>(draft_canary_buf.size(0)) * static_cast<int64_t>(draft_canary_buf.size(1));
+  p.use_target_labels = target_canary_buf.has_value();
+  if (p.use_target_labels) {
+    RuntimeCheck(target_last_slots.has_value(), "target_last_slots required when target_canary_buf is set");
+    TensorMatcher({num_lanes}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(target_last_slots.value());
+    p.target_labels = match_label_rows(target_canary_buf.value(), device_);
+    p.num_target_slots = static_cast<int64_t>(target_canary_buf.value().size(0)) *
+                         static_cast<int64_t>(target_canary_buf.value().size(1));
+    p.target_last_slots = static_cast<const int64_t*>(target_last_slots.value().data_ptr());
+  } else {
+    RuntimeCheck(expected_hashes.has_value(), "expected_hashes required when target_canary_buf is unset");
+    TensorMatcher({num_lanes}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(expected_hashes.value());
+    p.expected_hashes = static_cast<const int64_t*>(expected_hashes.value().data_ptr());
+  }
+  p.draft_last_slots = static_cast<const int64_t*>(draft_last_slots.data_ptr());
+  p.positions = static_cast<const int64_t*>(positions.data_ptr());
+  p.active_mask = static_cast<const uint8_t*>(active_mask.data_ptr());
+  p.num_lanes = n;
+  p.violation_sink.ring = static_cast<int64_t*>(violation_ring.data_ptr());
+  p.violation_sink.write_index = static_cast<int32_t*>(violation_write_index.data_ptr());
+  p.violation_sink.ring_capacity = static_cast<int32_t>(ring_cap.unwrap());
+  p.violation_sink.kernel_kind = static_cast<int32_t>(kernel_kind);
+  p.slot_run_counter = static_cast<int64_t*>(slot_run_counter.data_ptr());
+
+  const uint32_t threads = 128;
+  const uint32_t blocks = (static_cast<uint32_t>(n) + threads - 1) / threads;
+  LaunchKernel(blocks, threads, device_.unwrap())(canary_verify_terminal_hashes_kernel, p);
+}
+
 }  // namespace canary
 
 }  // namespace sglang
