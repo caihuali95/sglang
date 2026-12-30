@@ -6,6 +6,7 @@ import dataclasses
 import logging
 import threading
 import time
+import uuid
 from collections import OrderedDict, defaultdict
 from contextlib import nullcontext
 from typing import (
@@ -91,6 +92,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     PeerIncompatibilityError,
     canary_label_entries,
+    check_layout_identity,
     check_stage_state_wires,
     check_state_wire,
     defers_decode_allocation,
@@ -181,6 +183,10 @@ class KVTransferError(Exception):
         return f"KVTransferError(bootstrap_room={self.bootstrap_room}): {self.failure_reason}"
 
 
+# A bootstrap server's /health names its session here; the Rust server's too.
+BOOTSTRAP_SESSION_HEADER = "X-SGLang-Bootstrap-Session"
+
+
 @dataclasses.dataclass
 class PrefillServerInfo:
     # Topology fields (fetched from bootstrap server)
@@ -204,6 +210,12 @@ class PrefillServerInfo:
     state_wires: Optional[List[Optional[List[List[Optional[str]]]]]] = None
     # All current prefill ranks register non-checksum row sizes. Older peers may omit them.
     aux_item_lens: Optional[List[int]] = None
+    # The prefill's layout identity (`KVStorage.layout_identity`); None when it
+    # states none.
+    layout_identity: Optional[str] = None
+    # The bootstrap server's session: a decode's verdict on this prefill holds
+    # while its heartbeats answer from it. None from a server predating it.
+    session: Optional[str] = None
     decode_allocation_policy: str = "early"
     # Each prefill shard-group rank owns a subset of logical KV pages.
     enable_kv_cache_sharding: bool = False
@@ -2381,6 +2393,11 @@ class CommonKVManager(BaseKVManager):
             )
 
         self._check_prefill_state_entries(info)
+        check_layout_identity(
+            prefill=info.layout_identity,
+            decode=self.kv_args.layout_identity,
+            required=self.kv_args.requires_layout_identity,
+        )
 
         local_layout = self.dsv41_spec_layout
         if local_layout is not None or info.dsv41_spec_layout is not None:
@@ -2674,6 +2691,8 @@ class CommonKVManager(BaseKVManager):
         if wire:
             payload["state_wire"] = wire
         payload["aux_item_lens"] = self._required_aux_item_lens()
+        if self.kv_args.layout_identity is not None:
+            payload["layout_identity"] = self.kv_args.layout_identity
 
         if envs.SGLANG_RUST_SERVER.get() and self.attn_dp_size > 1:
             topology_rows = get_parallel().world_group.all_gather_object(payload)
@@ -3152,46 +3171,7 @@ class CommonKVManager(BaseKVManager):
                     addresses = list(self.prefill_info_table.keys())
 
                 for bootstrap_addr in addresses:
-                    session = None
-                    try:
-                        with self.session_pool_lock:
-                            session = self.session_pool[bootstrap_addr]
-                        response = session.get(
-                            f"http://{bootstrap_addr}/health",
-                            timeout=(2, 3),
-                            # The Rust server's /health skips its generation probe for this.
-                            headers={
-                                "Connection": "keep-alive",
-                                "X-SGLang-Bootstrap-Heartbeat": "1",
-                            },
-                        )
-                        if response.status_code == 200:
-                            self.heartbeat_failures[bootstrap_addr] = 0
-                            self._on_heartbeat_success(bootstrap_addr)
-                            self._note_prefill_generation(
-                                bootstrap_addr, response.headers
-                            )
-                        else:
-                            logger.info(
-                                f"Attempting to reconnect to {bootstrap_addr}..."
-                            )
-                            self.heartbeat_failures[bootstrap_addr] = (
-                                self.heartbeat_failures.get(bootstrap_addr, 0) + 1
-                            )
-                    except Exception:
-                        logger.info(f"Attempting to reconnect to {bootstrap_addr}...")
-                        self.heartbeat_failures[bootstrap_addr] = (
-                            self.heartbeat_failures.get(bootstrap_addr, 0) + 1
-                        )
-
-                    if (
-                        self.heartbeat_failures.get(bootstrap_addr, 0)
-                        >= self.max_failures
-                    ):
-                        self._handle_node_failure(bootstrap_addr)
-                        with self.session_pool_lock:
-                            if bootstrap_addr in self.session_pool:
-                                del self.session_pool[bootstrap_addr]
+                    self._probe_prefill(bootstrap_addr)
 
         t = threading.Thread(
             target=heartbeat_checker,
@@ -3221,6 +3201,58 @@ class CommonKVManager(BaseKVManager):
                     self._dropped_aux_rooms = set()
                 self._dropped_aux_rooms.add(room)
                 self.request_status[room] = KVPoll.Failed
+
+    def _probe_prefill(self, bootstrap_addr: str) -> None:
+        """One heartbeat to a prefill. A reply clears its misses and too many
+        misses drop it. A reply naming another bootstrap session than the one
+        its cached info came from, or naming one where that info named none, or
+        none where it named one, comes from a replacement at the same address:
+        it drops the prefill at once, so the next request checks the
+        replacement. Probes run one prefill after another, every heartbeat
+        interval, so a replacement can serve before this notices it."""
+        try:
+            with self.session_pool_lock:
+                session = self.session_pool[bootstrap_addr]
+            response = session.get(
+                f"http://{bootstrap_addr}/health",
+                timeout=(2, 3),
+                # The Rust server's /health skips its generation probe for this.
+                headers={
+                    "Connection": "keep-alive",
+                    "X-SGLang-Bootstrap-Heartbeat": "1",
+                },
+            )
+            if response.status_code == 200:
+                self.heartbeat_failures[bootstrap_addr] = 0
+                info = self.prefill_info_table.get(bootstrap_addr)
+                replied = response.headers.get(BOOTSTRAP_SESSION_HEADER)
+                if info is not None and info.session != replied:
+                    logger.warning(
+                        f"Prefill server {bootstrap_addr} answers from bootstrap "
+                        f"session {replied or 'none'}, not "
+                        f"{info.session or 'none'}: it was replaced, so its next "
+                        "request checks it again."
+                    )
+                    self.heartbeat_failures[bootstrap_addr] = self.max_failures
+                else:
+                    self._on_heartbeat_success(bootstrap_addr)
+                    self._note_prefill_generation(bootstrap_addr, response.headers)
+            else:
+                logger.info(f"Attempting to reconnect to {bootstrap_addr}...")
+                self.heartbeat_failures[bootstrap_addr] = (
+                    self.heartbeat_failures.get(bootstrap_addr, 0) + 1
+                )
+        except Exception:
+            logger.info(f"Attempting to reconnect to {bootstrap_addr}...")
+            self.heartbeat_failures[bootstrap_addr] = (
+                self.heartbeat_failures.get(bootstrap_addr, 0) + 1
+            )
+
+        if self.heartbeat_failures.get(bootstrap_addr, 0) >= self.max_failures:
+            self._handle_node_failure(bootstrap_addr)
+            with self.session_pool_lock:
+                if bootstrap_addr in self.session_pool:
+                    del self.session_pool[bootstrap_addr]
 
     def _on_heartbeat_success(self, bootstrap_addr: str):
         """Hook called on successful heartbeat. Override for backend-specific cleanup."""
@@ -4469,6 +4501,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.app = web.Application()
         self.store = dict()
         self.lock = asyncio.Lock()
+        # Named in every answer and heartbeat reply (`BOOTSTRAP_SESSION_HEADER`):
+        # a replacement at the same address names another.
+        self.session = uuid.uuid4().hex
         # The event loop only keeps weak references to tasks, so a long-lived
         # task needs a strong reference to survive garbage collection.
         self._background_tasks: Set[asyncio.Task] = set()
@@ -4488,6 +4523,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.watermark_policy: Optional[str] = None
         self.state_wire_by_stage: Dict[int, Optional[list]] = {}
         self.aux_item_lens: Optional[List[int]] = None
+        self.layout_identity: Optional[str] = None
         self.follow_bootstrap_room: Optional[bool] = None
         self.enable_dsa_cache_layer_split: Optional[bool] = None
         self.enable_cp_tp_group_sharing: Optional[bool] = None
@@ -4542,7 +4578,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.app.router.add_get("/health", self._handle_health_check)
 
     def _generation_header(self) -> Dict[str, str]:
-        return {PREFILL_GENERATION_HEADER: str(self._generation)}
+        return {
+            PREFILL_GENERATION_HEADER: str(self._generation),
+            BOOTSTRAP_SESSION_HEADER: self.session,
+        }
 
     async def _handle_health_check(self, request):
         return web.Response(text="OK", status=200, headers=self._generation_header())
@@ -4564,6 +4603,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 self.prefill_port_table.clear()
                 self._registered_count = 0  # a fetch waits again until every rank of the next prefill stint is here
                 self._generation += 1
+                self.session = uuid.uuid4().hex
+                self.layout_identity = None
+                self.spec_kv_layout = None
+                self.state_wire_by_stage.clear()
+                self.room_to_dp_rank.clear()
         return web.Response(text="OK", status=200, headers=self._generation_header())
 
     async def _handle_route(self, request: web.Request):
@@ -4637,6 +4681,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 text="DeepSeek-V4.1 DSpark PD layout differs across prefill ranks",
                 status=400,
             )
+        layout_identity = data.get("layout_identity")
+        if self._registered_count and self.layout_identity != layout_identity:
+            return web.Response(
+                text="Unified page layouts differ across prefill ranks", status=400
+            )
         if (
             self.spec_kv_layout is not None
             and spec_kv_layout is not None
@@ -4676,6 +4725,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         if self.spec_kv_layout is None:
             self.spec_kv_layout = spec_kv_layout
         self.decode_allocation_policy = policy
+        self.layout_identity = layout_identity
         self.watermark_policy = watermark_policy
         self.aux_item_lens = aux_item_lens
         self.state_wire_by_stage[pp_rank] = rank_state_wire
@@ -4802,6 +4852,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 state_wire=self._state_wire(),
                 state_wires=self._state_wires(),
                 aux_item_lens=self.aux_item_lens,
+                layout_identity=self.layout_identity,
+                session=self.session,
                 follow_bootstrap_room=(
                     self.follow_bootstrap_room
                     if self.follow_bootstrap_room is not None
@@ -4839,6 +4891,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("state_wire")
             if not info.state_wires:
                 payload.pop("state_wires")
+            if info.layout_identity is None:
+                payload.pop("layout_identity")
             if info.aux_item_lens is None:
                 payload.pop("aux_item_lens")
             return web.json_response(
