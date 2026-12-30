@@ -158,6 +158,7 @@ from sglang.srt.model_loader.weight_utils import (
     np_cache_weights_iterator,
     pt_weights_iterator,
     safetensors_weights_iterator,
+    selected_weights_version,
     set_runai_streamer_env,
     should_auto_prefetch_checkpoints,
 )
@@ -493,6 +494,12 @@ class BaseModelLoader(ABC):
     def __init__(self, load_config: LoadConfig):
         self.load_config = load_config
 
+    @property
+    def weights_version(self) -> Optional[str]:
+        """An immutable name for the weights this loader selected
+        (`selected_weights_version`), or None when it cannot name them."""
+        return None
+
     def model_quant_config(
         self, model_config: ModelConfig
     ) -> Optional[QuantizationConfig]:
@@ -638,6 +645,9 @@ def _load_validated_weights(
 
 class DefaultModelLoader(BaseModelLoader):
     """Model loader that can load different file types from disk."""
+
+    # The version of each set of weight files this loader resolved to iterate.
+    _selected_versions: Tuple[Optional[str], ...] = ()
 
     # default number of thread when enable multithread weight loading
     DEFAULT_NUM_THREADS = 8
@@ -871,6 +881,12 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
+    @property
+    def weights_version(self) -> Optional[str]:
+        if not self._selected_versions or None in self._selected_versions:
+            return None
+        return "+".join(v for v in self._selected_versions if v is not None)
+
     def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
         # Prefixing and draft layer remapping happen after file iteration.
         if source.prefix or self.load_config.draft_model_idx is not None:
@@ -878,6 +894,42 @@ class DefaultModelLoader(BaseModelLoader):
         return filter_safetensors_files_by_weight_name(
             hf_weights_files=files,
             is_unused_weight=source.is_unused_weight,
+        )
+
+    def _resolve_source(self, source: Source) -> ResolvedSource:
+        """The checkpoint files the loader iterates for ``source``, whether now
+        or after a startup prefetch; it records the version of the weights
+        they hold (`weights_version`)."""
+        hf_folder, weight_files, use_safetensors = self._prepare_weights(
+            source.model_or_path,
+            source.revision,
+            source.fall_back_to_pt,
+            source.allow_patterns_overrides,
+            source.safetensors_index_file,
+        )
+        if use_safetensors and source.model_config is not None:
+            weight_files = maybe_add_mtp_safetensors(
+                weight_files,
+                hf_folder,
+                "model.safetensors.index.json",
+                source.model_config.hf_config,
+            )
+        if use_safetensors:
+            weight_files = self._select_safetensors_files(
+                source=source, files=weight_files
+            )
+        self._selected_versions += (
+            selected_weights_version(
+                folder=hf_folder,
+                files=weight_files,
+                from_hub=not os.path.isdir(source.model_or_path),
+            ),
+        )
+        return DefaultModelLoader.ResolvedSource(
+            source=source,
+            hf_folder=hf_folder,
+            weight_files=tuple(weight_files),
+            use_safetensors=use_safetensors,
         )
 
     def _get_weights_iterator(
@@ -893,28 +945,10 @@ class DefaultModelLoader(BaseModelLoader):
         use_multithread = extra_config.get("enable_multithread_load", True)
 
         if resolved_source is None:
-            hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
-                source.model_or_path,
-                source.revision,
-                source.fall_back_to_pt,
-                source.allow_patterns_overrides,
-                source.safetensors_index_file,
-            )
-            if use_safetensors and source.model_config is not None:
-                hf_weights_files = maybe_add_mtp_safetensors(
-                    hf_weights_files,
-                    hf_folder,
-                    "model.safetensors.index.json",
-                    source.model_config.hf_config,
-                )
-            if use_safetensors:
-                hf_weights_files = self._select_safetensors_files(
-                    source=source, files=hf_weights_files
-                )
-        else:
-            hf_folder = resolved_source.hf_folder
-            hf_weights_files = list(resolved_source.weight_files)
-            use_safetensors = resolved_source.use_safetensors
+            resolved_source = self._resolve_source(source)
+        hf_folder = resolved_source.hf_folder
+        hf_weights_files = list(resolved_source.weight_files)
+        use_safetensors = resolved_source.use_safetensors
         _checkpoint_files[(source.model_or_path, source.revision)] = (
             hf_folder,
             tuple(hf_weights_files),
@@ -1133,35 +1167,7 @@ class DefaultModelLoader(BaseModelLoader):
             )
         )
 
-        resolved_sources = []
-        for source in sources:
-            hf_folder, weight_files, use_safetensors = self._prepare_weights(
-                source.model_or_path,
-                source.revision,
-                source.fall_back_to_pt,
-                source.allow_patterns_overrides,
-                source.safetensors_index_file,
-            )
-            if use_safetensors and source.model_config is not None:
-                weight_files = maybe_add_mtp_safetensors(
-                    weight_files,
-                    hf_folder,
-                    "model.safetensors.index.json",
-                    source.model_config.hf_config,
-                )
-            if use_safetensors:
-                weight_files = self._select_safetensors_files(
-                    source=source, files=weight_files
-                )
-            resolved_sources.append(
-                DefaultModelLoader.ResolvedSource(
-                    source=source,
-                    hf_folder=hf_folder,
-                    weight_files=tuple(weight_files),
-                    use_safetensors=use_safetensors,
-                )
-            )
-        return tuple(resolved_sources)
+        return tuple(self._resolve_source(source) for source in sources)
 
     @staticmethod
     def start_checkpoint_prefetch(
