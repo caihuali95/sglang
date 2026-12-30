@@ -19,13 +19,17 @@ from sglang.srt.mem_cache.kv.decl import MHAGeometry, MLAGeometry
 from sglang.srt.mem_cache.kv.layout.base import (
     HostPoolOptions,
     SubPoolSpec,
-    _check_row_alignment,
     band_units,
     check_physical_id_bound,
     dense_unit_layout,
     layer_rows,
 )
-from sglang.srt.mem_cache.kv.layout.unit import UnitLayout, rows_view
+from sglang.srt.mem_cache.kv.layout.unit import (
+    UnitLayout,
+    _check_row_alignment,
+    replicated_token_layout,
+    rows_view,
+)
 from sglang.srt.mem_cache.kv.memory.views import MLAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.layout.token_major import (
@@ -35,7 +39,6 @@ from sglang.srt.mem_cache.layout.token_major import (
     align_part_offset,
     draft_rows,
     draft_rows_bytes,
-    replicated_token_layout,
     store_dtype_for,
 )
 from sglang.srt.mem_cache.memory_pool import (
