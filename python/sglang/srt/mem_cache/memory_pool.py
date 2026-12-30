@@ -70,7 +70,7 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
     set_mla_kv_buffer_triton_fp8_quant,
     set_mla_kv_scale_buffer_triton,
 )
-from sglang.kernels.ops.kvcache.paged_rows import paged_layout
+from sglang.kernels.ops.kvcache.paged_rows import paged_rows
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache,
     quantize_k_cache_separate,
@@ -6019,7 +6019,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             and cache_k.shape[-1] == self.kv_lora_rank + self.qk_rope_head_dim
             and self.qk_rope_head_dim > 0
             and cache_k.stride(-1) == 1
-            and paged_layout(dst) is None
+            and paged_rows(dst).packed
             and not get_parallel().dcp_enabled
         ):
             # reserved_skip_index=-1: the torch index_put path writes slot 0 too
@@ -6201,7 +6201,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             and cache_k_rope.numel() > 0
             # The cast kernel takes row strides, but not column strides.
             and cache_k_nope.stride(-1) == cache_k_rope.stride(-1) == 1
-            and paged_layout(dst_buffer) is None
+            and paged_rows(dst_buffer).packed
         ):
             world = self._write_loc_dcp_span
             set_mla_kv_buffer_triton_fp8_quant(

@@ -10,13 +10,25 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
-from sglang.kernels.ops.kvcache.paged_rows import paged_layout, paged_row_offset
+from sglang.kernels.ops.kvcache.paged_rows import (
+    paged_row_offset,
+    paged_rows,
+)
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     fp8_ds_mla_quant_tile,
     fp8_ds_mla_row_width,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx1250_supported
+
+
+def _paged_launch_args(kv_buffer: torch.Tensor, dcp_world_size: int = 1):
+    """A latent buffer's row stride and the ``PAGE_SIZE`` / ``PAGE_STRIDE``
+    kernel arguments that `paged_row_offset` addresses its rows with."""
+    page_size, page_stride, row_stride = paged_rows(kv_buffer).kernel_args()
+    if page_size > 1:
+        assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
+    return row_stride, {"PAGE_SIZE": page_size, "PAGE_STRIDE": page_stride}
 
 
 @triton.jit
@@ -35,7 +47,7 @@ def set_mla_kv_buffer_kernel(
     DCP_RANK: tl.constexpr,
     DCP_WORLD_SIZE: tl.constexpr,
     USE_GDC: tl.constexpr = False,
-    # A paged buffer (`paged_layout`): buffer_stride is then its row stride.
+    # `paged_rows`: buffer_stride is the row stride; PAGE_SIZE 1 for packed pages.
     PAGE_SIZE: tl.constexpr = 1,
     PAGE_STRIDE: tl.constexpr = 0,
 ):
@@ -165,10 +177,9 @@ def set_mla_kv_buffer_naive(
     # view, not reshape: the destination must alias kv_buffer, and a layout
     # reshape would have to copy is one this write cannot serve. The sources
     # are read-only, so a copy there is harmless.
-    paged = paged_layout(kv_buffer)
     is_4d = kv_buffer.dim() == 4
     if is_4d:
-        if paged is not None:
+        if not paged_rows(kv_buffer).packed:
             assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
         page_size = kv_buffer.shape[1]
         rows = kv_buffer[:, :, 0, :]
@@ -224,22 +235,6 @@ def capture_mla_row_writes():
         yield writes
     finally:
         _captured_writes.reset(token)
-
-
-def _row_addressing(kv_buffer: torch.Tensor, dcp_world_size: int):
-    """``(row_stride, {PAGE_SIZE, PAGE_STRIDE})`` for set_mla_kv_buffer_kernel to
-    address token rows in ``kv_buffer``, flat or paged (``paged_layout``)."""
-    paged = paged_layout(kv_buffer)
-    if paged is not None:
-        assert dcp_world_size == 1, "a paged buffer holds rank-local rows"
-        page_size, page_stride, row_stride = paged
-        return row_stride, {"PAGE_SIZE": page_size, "PAGE_STRIDE": page_stride}
-    if kv_buffer.dim() == 4:
-        row_stride = (
-            kv_buffer.stride(0) if kv_buffer.shape[1] == 1 else kv_buffer.stride(1)
-        )
-        return row_stride, {"PAGE_SIZE": 1, "PAGE_STRIDE": 0}
-    return kv_buffer.stride(0), {"PAGE_SIZE": 1, "PAGE_STRIDE": 0}
 
 
 def _set_mla_kv_buffer_impl(
@@ -309,7 +304,7 @@ def _set_mla_kv_buffer_impl(
     has_rope = cache_k_rope is not None and cache_k_rope.numel() > 0
     n_loc = loc.numel()
     nope_dim = cache_k_nope.shape[-1]
-    row_stride, page_kwargs = _row_addressing(kv_buffer, dcp_world_size)
+    row_stride, page_kwargs = _paged_launch_args(kv_buffer, dcp_world_size)
 
     if not has_rope:
         BLOCK = triton.next_power_of_2(nope_dim)
@@ -440,7 +435,7 @@ def set_mla_kv_buffer_cast_triton(
     """Scatter bf16 rows into a lower-precision buffer (raw fp8), casting on
     store: one kernel instead of a cast per input plus the copy."""
     nope_dim, rope_dim = cache_k_nope.shape[-1], cache_k_rope.shape[-1]
-    row_stride, page_kwargs = _row_addressing(kv_buffer, dcp_world_size)
+    row_stride, page_kwargs = _paged_launch_args(kv_buffer, dcp_world_size)
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
     set_mla_kv_buffer_kernel[(loc.numel(), 1)](
         kv_buffer,
@@ -576,7 +571,6 @@ def set_mla_kv_buffer_fp8_ds_mla_covered(
         and cache_k_rope.device == kv_buffer.device
         and kv_buffer.is_contiguous()
         and kv_buffer.storage_offset() % 4 == 0
-        and paged_layout(kv_buffer) is None
         and kv_buffer.shape[-1] == fp8_ds_mla_row_width(nope_dim, rope_dim)
         and cache_k_nope.dtype == cache_k_rope.dtype == torch.bfloat16
         and nope_dim > 0
@@ -680,6 +674,8 @@ def set_mla_kv_buffer_fp8_quant_kernel(
     DCP_WORLD_SIZE: tl.constexpr = 1,
     USE_GDC: tl.constexpr = False,
     SATURATE_INF: tl.constexpr = False,
+    PAGE_SIZE: tl.constexpr = 1,
+    PAGE_STRIDE: tl.constexpr = 0,
 ):
     """Fuse BF16/FP16->FP8 cast with paged KV write."""
     pid_loc = tl.program_id(0)
@@ -697,7 +693,11 @@ def set_mla_kv_buffer_fp8_quant_kernel(
     is_valid = (loc != reserved_skip_index) & (loc % DCP_WORLD_SIZE == DCP_RANK)
     safe_loc = tl.where(is_valid, loc, 0)
     safe_loc = safe_loc // DCP_WORLD_SIZE
-    dst_ptr = kv_buffer_fp8_ptr + safe_loc * buffer_stride + offs
+    dst_ptr = (
+        kv_buffer_fp8_ptr
+        + paged_row_offset(safe_loc, PAGE_STRIDE, buffer_stride, PAGE_SIZE)
+        + offs
+    )
 
     if base + BLOCK <= nope_dim:
         src = tl.load(
@@ -756,6 +756,7 @@ def set_mla_kv_buffer_triton_fp8_quant(
     are written, at row ``loc // dcp_world_size``.
     """
     kv_buffer_fp8 = kv_buffer.view(fp8_dtype)
+    row_stride, page_kwargs = _paged_launch_args(kv_buffer_fp8, dcp_world_size)
 
     nope_dim = cache_k_nope.shape[-1]
     rope_dim = cache_k_rope.shape[-1]
@@ -772,7 +773,7 @@ def set_mla_kv_buffer_triton_fp8_quant(
         cache_k_rope,
         loc,
         reserved_skip_index,
-        kv_buffer_fp8.stride(0),
+        row_stride,
         cache_k_nope.stride(0),
         cache_k_rope.stride(0),
         nope_dim,
@@ -782,6 +783,7 @@ def set_mla_kv_buffer_triton_fp8_quant(
         DCP_WORLD_SIZE=dcp_world_size,
         # gfx1250's cast saturates finite values to 448 but turns infinities into NaN.
         SATURATE_INF=is_gfx1250_supported() and fp8_dtype == torch.float8_e4m3fn,
+        **page_kwargs,
         **pdl_kwargs,
     )
 
@@ -932,7 +934,7 @@ def get_mla_kv_buffer_naive(
     cache_k_rope: Optional[torch.Tensor] = None,
 ) -> None:
     """Torch-native gather mirroring ``get_mla_kv_buffer_kernel`` for flat and
-    paged (``paged_layout``) buffers."""
+    paged (``paged_rows``) buffers."""
     idx = loc.to(torch.int64)
     if kv_buffer.dim() == 4:
         page_size = kv_buffer.shape[1]
@@ -968,7 +970,7 @@ def get_mla_kv_buffer_triton(
     nope_dim = cache_k_nope.shape[-1]  # 512
     n_loc = loc.numel()
     grid = (n_loc,)
-    row_stride, page_kwargs = _row_addressing(kv_buffer, 1)
+    row_stride, page_kwargs = _paged_launch_args(kv_buffer)
 
     has_rope = cache_k_rope is not None and cache_k_rope.numel() > 0
     if not has_rope:
