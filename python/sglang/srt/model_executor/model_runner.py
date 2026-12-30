@@ -2470,7 +2470,9 @@ class ModelRunner:
         forward_batch.mamba_cow_src_indices = None
         forward_batch.mamba_cow_dst_indices = None
 
-    def _verify_state_canary_before_forward(self, forward_batch: ForwardBatch) -> None:
+    def _verify_state_canary_before_forward(
+        self, forward_batch: ForwardBatch, *, replays_decode_graph: bool = False
+    ) -> None:
         if (
             not self.is_draft_worker
             and self.canary_manager is not None
@@ -2482,6 +2484,7 @@ class ModelRunner:
             self.canary_manager.verify_state_before_forward(
                 forward_batch,
                 runner_ids=self.runner_ids,
+                replays_decode_graph=replays_decode_graph,
             )
 
     @_in_model_scope
@@ -2531,7 +2534,9 @@ class ModelRunner:
 
             # Replay cuda graph if applicable
             if can_run_graph:
-                self._verify_state_canary_before_forward(forward_batch)
+                self._verify_state_canary_before_forward(
+                    forward_batch, replays_decode_graph=True
+                )
                 ret = self.decode_cuda_graph_runner.execute(
                     forward_batch,
                     pp_proxy_tensors=pp_proxy_tensors,

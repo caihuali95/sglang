@@ -35,3 +35,10 @@ register_op(
     CUDA_ONLY,
     module="state",
 )
+
+register_op(
+    "kv_canary.launch_state_canary_prepare_graph_decode_kernel",
+    KernelBackend.JIT,
+    CUDA_ONLY,
+    module="state",
+)
