@@ -34,6 +34,8 @@ from sglang.srt.mem_cache.kv.decl import (
     with_state_ple,
     with_state_replay,
 )
+from sglang.srt.mem_cache.kv.layout.base import layer_rows
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
@@ -434,6 +436,7 @@ class TestDeclaredParts(CustomTestCase):
                                 arena=a.arena,
                                 plan=storage._plan,
                                 owner="full",
+                                runner=depth,
                                 page_size=4,
                                 lanes_by_host={"draft_swa": {0: depth}},
                             ),
@@ -700,8 +703,8 @@ class TestDeclaredParts(CustomTestCase):
         mla = MLAView(
             arena=storage.allocator.arena,
             spec=spec,
+            layout=plan.unit_layout(spec.name),
             kv_cache_dtype=torch.bfloat16,
-            page_size=4,
         )
         arena = storage.allocator.arena
         prefix = arena.raw.numel() // 2
@@ -1375,7 +1378,7 @@ class TestDeclaredParts(CustomTestCase):
 
     def test_decode_replay_records_and_cursor_move_together(self):
         """The decode ring and its cursor lag the slot's state, so they are the
-        slot's: copied, cleared and backed up with its entry."""
+        slot's: copied and cleared with its entry."""
         storage, plan, _ = _build(
             state=True,
             replay=StateReplay(
@@ -1388,12 +1391,14 @@ class TestDeclaredParts(CustomTestCase):
         for part in view.extra_parts:
             view.extra_views[part.name].select(part.row_axis, 3).fill_(5)
         view.copy_from(torch.tensor([3]), torch.tensor([7]))
-        saved = view.get_cpu_copy(torch.tensor([7]))
-        view.clear_slots(torch.tensor([7]))
-        view.load_cpu_copy(saved, torch.tensor([7]))
         for part in view.extra_parts:
             self.assertTrue(
                 torch.all(view.extra_views[part.name].select(part.row_axis, 7) == 5)
+            )
+        view.clear_slots(torch.tensor([7]))
+        for part in view.extra_parts:
+            self.assertTrue(
+                torch.all(view.extra_views[part.name].select(part.row_axis, 7) == 0)
             )
         self.assertIs(view.replayssm_write_pos, view.extra_views["replayssm_write_pos"])
 
@@ -1519,18 +1524,12 @@ class TestDeclaredParts(CustomTestCase):
             self.assertTrue(
                 torch.all(view.extra_views[p.name].select(p.row_axis, 7) == 23)
             )
-        saved = view.get_cpu_copy(torch.tensor([7]))
         view.clear_slots(torch.tensor([7]))
         for p in parts:
             self.assertTrue(
                 torch.all(
                     view.extra_views[p.name].select(p.row_axis, 7) == p.reset_value
                 )
-            )
-        view.load_cpu_copy(saved, torch.tensor([7]))
-        for p in parts:
-            self.assertTrue(
-                torch.all(view.extra_views[p.name].select(p.row_axis, 7) == 23)
             )
         info = view.get_device_pool_infos()[0].buffer_info
         self.assertEqual(len(info.extra_checkpoint_buffers), len(parts))
@@ -1591,7 +1590,17 @@ class TestDeclaredParts(CustomTestCase):
                     self.assertIsNotNone(ids)
                     draft = allocator.window_allocators[band]
                     physical = draft.ids.translate(ids).long()
-                    k, v = plan.sub_pool(band).spec.draft_views(storage.allocator.arena)
+                    k, v = (
+                        layer_rows(
+                            storage.allocator.arena,
+                            sub_pool=band,
+                            layout=plan.unit_layout(band),
+                            family=family,
+                            layer_ids=(0,),
+                            owner=draft_owner(0),
+                        )
+                        for family in ("k", "v")
+                    )
                     k[0][physical] = 11
                     v[0][physical] = 13
                     allocator.free_swa_segment(ids[:4], start_pos=0)
@@ -2622,6 +2631,7 @@ class TestDeclaredParts(CustomTestCase):
                     arena=alloc.arena,
                     plan=plan,
                     owner="full",
+                    runner=0,
                     page_size=4,
                     lanes_by_host={"window_16": {0: 0}},
                 )
@@ -2730,8 +2740,9 @@ class TestDeclaredParts(CustomTestCase):
         view = DraftMLAView(
             arena=alloc.arena,
             host_spec=plan.owner().spec,
+            layout=plan.unit_layout(plan.owner().name),
+            owner=draft_owner(0),
             layer_lanes={0: 0, 1: 1},
-            page_size=4,
         )
         from sglang.srt.mem_cache.layout.token_major import draft_rows
 
@@ -2803,8 +2814,9 @@ class TestDeclaredParts(CustomTestCase):
                     draft_pool = DraftMHAView(
                         arena=alloc.arena,
                         host_spec=plan.owner().spec,
+                        layout=plan.unit_layout(plan.owner().name),
+                        owner=draft_owner(0),
                         layer_lanes={0: 0},
-                        page_size=4,
                     )
                     draft = RunnerIds(
                         req_to_token=table,

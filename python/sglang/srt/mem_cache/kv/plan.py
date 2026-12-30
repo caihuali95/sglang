@@ -9,7 +9,7 @@ buffer's low end, the last grows down from its high end, any between float.
 """
 
 import math
-from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple, Type
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple, Type
 
 import msgspec
 import torch
@@ -54,6 +54,7 @@ from sglang.srt.mem_cache.kv.layout.unit import (
     LAYER_MAJOR,
     TypeRows,
     UnitLayout,
+    draft_owner,
     identity,
 )
 from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
@@ -232,6 +233,38 @@ def _target_layer_ids(sub_pool: PlannedSubPool, rows: TypeRows) -> Tuple[int, ..
     )
 
 
+def bind_rows(
+    layout: UnitLayout,
+    *,
+    sub_pool: str,
+    target_layer_ids: Callable[[TypeRows], Tuple[int, ...]],
+    fused_draft: Optional[FusedDraftPlacement],
+) -> UnitLayout:
+    """Sub-pool ``sub_pool``'s ``layout`` with each row type bound to what
+    reads it: a target row type to the model layers ``target_layer_ids``
+    gives it, the fused draft's to the lanes each runner reads, one row type
+    per runner (`draft_owner`)."""
+    types = []
+    for rows in layout.types:
+        if rows.owner == "target":
+            types.append(
+                msgspec.structs.replace(rows, layer_ids=target_layer_ids(rows))
+            )
+            continue
+        for runner in range(len(fused_draft.runners)):
+            lanes = tuple(fused_draft.lanes_for(runner, sub_pool))
+            if lanes:
+                types.append(
+                    msgspec.structs.replace(
+                        rows,
+                        owner=draft_owner(runner),
+                        layer_ids=lanes,
+                        layer_offsets=tuple(rows.layer_offsets[i] for i in lanes),
+                    )
+                )
+    return msgspec.structs.replace(layout, types=tuple(types))
+
+
 class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
     page_size: int
     # Chain order: the grow-up end first, the grow-down end last.
@@ -255,25 +288,12 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
         type bound to what reads it: the model layers the target's rows serve,
         or the lanes one draft runner reads."""
         sub_pool = self.sub_pool(name)
-        layout = sub_pool.spec.unit_layout(page_size=sub_pool.unit)
-        types = []
-        for rows in layout.types:
-            if rows.owner == "target":
-                ids = _target_layer_ids(sub_pool, rows)
-                types.append(msgspec.structs.replace(rows, layer_ids=ids))
-                continue
-            for runner in range(len(self.fused_draft.runners)):
-                lanes = tuple(self.fused_draft.lanes_for(runner, name))
-                if lanes:
-                    types.append(
-                        msgspec.structs.replace(
-                            rows,
-                            owner=f"draft.{runner}",
-                            layer_ids=lanes,
-                            layer_offsets=tuple(rows.layer_offsets[i] for i in lanes),
-                        )
-                    )
-        return msgspec.structs.replace(layout, types=tuple(types))
+        return bind_rows(
+            sub_pool.spec.unit_layout(page_size=sub_pool.unit),
+            sub_pool=name,
+            target_layer_ids=lambda rows: _target_layer_ids(sub_pool, rows),
+            fused_draft=self.fused_draft,
+        )
 
     def layout_identity(self) -> str:
         """What PD peers must lay out alike (`kv/layout/unit.py`)."""
@@ -934,8 +954,11 @@ def plan_kv_storage(
                     f"{part.name!r} part; a part's name names it in the whole "
                     "plan, so each part needs its own"
                 )
-    return KVStoragePlan(
+    plan = KVStoragePlan(
         page_size=page_size,
         sub_pools=tuple(sub_pools),
         fused_draft=fused_draft,
     )
+    for sub_pool in plan.sub_pools:
+        plan.unit_layout(sub_pool.name).validate()
+    return plan

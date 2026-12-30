@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import ClassVar, Mapping, Optional, Tuple
+from typing import ClassVar, List, Mapping, Optional, Sequence, Tuple
 
 import msgspec
 import torch
@@ -13,6 +13,7 @@ from sglang.srt.mem_cache.kv.layout.unit import (
     TOKEN_MAJOR,
     TypeRows,
     UnitLayout,
+    flat_rows,
 )
 from sglang.srt.mem_cache.layout.fused_draft import check_draft_part
 from sglang.srt.mem_cache.layout.token_major import (
@@ -20,6 +21,7 @@ from sglang.srt.mem_cache.layout.token_major import (
     DensePart,
     draft_rows,
     replicated_token_layout,
+    store_dtype_for,
 )
 
 
@@ -45,10 +47,40 @@ def check_physical_id_bound(*, sub_pool: str, n_rows: int) -> None:
     )
 
 
-def dense_rows(arena, name: str) -> int:
-    """Token rows a dense view of band ``name`` spans: whole units only."""
-    unit = arena.band(name).unit_entries
-    return arena.extent_entries(name) // unit * unit
+def band_units(arena, *, name: str) -> int:
+    """The whole units of band ``name`` its views span."""
+    return arena.extent_entries(name) // arena.band(name).unit_entries
+
+
+def layer_rows(
+    arena,
+    *,
+    sub_pool: str,
+    layout: UnitLayout,
+    family: str,
+    layer_ids: Sequence[int],
+    owner: str = "target",
+) -> List[torch.Tensor]:
+    """Per layer of ``layer_ids`` (model layers, or a draft runner's lanes),
+    ``owner``'s rows of KV family ``family`` in band ``sub_pool`` of
+    ``arena``, as one run indexed by physical id (`flat_rows`) of their
+    storage dtype (bytes for FP8)."""
+    if not layer_ids:
+        return []
+    rows = layout.rows(part=KV_PART, family=family, owner=owner)
+    pages = band_units(arena, name=sub_pool)
+    check_physical_id_bound(sub_pool=sub_pool, n_rows=pages * rows.rows_per_page)
+    return [
+        flat_rows(
+            raw=arena.raw,
+            layout=layout,
+            rows=rows,
+            layer=layer,
+            pages=pages,
+            dtype=store_dtype_for(rows.dtype),
+        )
+        for layer in layer_ids
+    ]
 
 
 @dataclass(frozen=True, kw_only=True)

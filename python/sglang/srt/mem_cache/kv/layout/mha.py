@@ -19,9 +19,8 @@ from sglang.srt.mem_cache.kv.layout.base import (
     HostPoolOptions,
     SubPoolSpec,
     _check_row_alignment,
-    check_physical_id_bound,
-    dense_rows,
     dense_unit_layout,
+    layer_rows,
 )
 from sglang.srt.mem_cache.kv.layout.unit import UnitLayout
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
@@ -31,7 +30,6 @@ from sglang.srt.mem_cache.layout.token_major import (
     DensePart,
     align_entry_bytes,
     align_part_offset,
-    build_dense_views,
     draft_rows,
     draft_rows_bytes,
     replicated_token_layout,
@@ -189,6 +187,8 @@ class MHASubPoolSpec(SubPoolSpec):
         return parts
 
     def layout(self) -> DenseEntryLayout:
+        """The entry as dense parts. Only tests read it: the views take their
+        rows from the unit layout."""
         parts = self._target_parts()
         if self.draft_part is not None:
             if self.draft_part.token_replicas > 1:
@@ -211,45 +211,6 @@ class MHASubPoolSpec(SubPoolSpec):
             ),
         )
 
-    def views(self, arena, parts=("k", "v")) -> Tuple[List[torch.Tensor], ...]:
-        """Per-layer views of ``parts`` (K and V by default) over this
-        sub-pool's band of ``arena``, indexed by the physical token id."""
-        if not self.layer_num:
-            return tuple([] for _ in parts)
-        rows = dense_rows(arena, self.name)
-        check_physical_id_bound(sub_pool=self.name, n_rows=rows)
-        return tuple(self._part_views(arena, rows, part) for part in parts)
-
-    def draft_views(self, arena) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
-        """Per-layer K and V views of the draft parts fused into this
-        sub-pool's entries: the same rows, the same ids."""
-        part = self.draft_part
-        assert part is not None, f"sub-pool {self.name!r} carries no fused draft part"
-        rows = dense_rows(arena, self.name)
-        layout = (
-            self.layout()
-            if part.token_replicas == 1
-            else replicated_token_layout(self._target_parts(), part)[1]
-        )
-        return tuple(
-            build_dense_views(
-                arena.raw,
-                layout=layout,
-                part_name=name,
-                num_slots=rows * part.token_replicas,
-            )
-            for name in (
-                ("draft_kv",)
-                if isinstance(part.geometry, MLAGeometry)
-                else ("draft_k", "draft_v")
-            )
-        )
-
-    def _part_views(self, arena, rows: int, part: str) -> List[torch.Tensor]:
-        return build_dense_views(
-            arena.raw, layout=self.layout(), part_name=part, num_slots=rows
-        )
-
     def get_dtype(self) -> torch.dtype:
         return self.store_dtype
 
@@ -257,8 +218,9 @@ class MHASubPoolSpec(SubPoolSpec):
 class MHAView(MHAKVView):
     """One MHA sub-pool's per-layer K and V over its band of a `KVArena`:
     ``(rows, head_num, head_dim)`` tensors whose slot stride is the whole entry,
-    indexed by the physical token id. The arena owns, moves and zeroes the
-    bytes; writes take physical ids in this sub-pool's id space.
+    indexed by the physical token id, read from the sub-pool's unit layout.
+    The arena owns, moves and zeroes the bytes; writes take physical ids in
+    this sub-pool's id space.
 
     Its per-layer methods take the view's layer index (the router's
     ``KVLayer.view_layer_id``) offset by ``start_layer``.
@@ -271,8 +233,6 @@ class MHAView(MHAKVView):
     is_quantized_kv_cache = False
     k_scale_buffer = None
     v_scale_buffer = None
-    # Retraction moves state separately; this view copies token KV only.
-    cpu_copy_carries_mamba = False
     layer_shard_enabled = False
     post_capture_active = False
     use_hnd = False
@@ -286,27 +246,33 @@ class MHAView(MHAKVView):
     custom_mem_pool = None
     allocation_label = None
     mem_usage = 0.0  # the arena logs the real size
-    cpu_offloading_chunk_size = 8192
 
     def __init__(
         self,
         *,
         arena: "KVArena",
         spec: MHASubPoolSpec,
-        page_size: int,
+        layout: UnitLayout,
         model_layer_ids: Tuple[int, ...],
         start_layer: int = 0,
         end_layer: Optional[int] = None,
         enable_alt_stream: bool = True,
     ):
+        families = ("k", "v", "k_scale", "v_scale") if spec.is_mxfp8 else ("k", "v")
+        k_buffer, v_buffer, *scales = (
+            layer_rows(
+                arena,
+                sub_pool=spec.name,
+                layout=layout,
+                family=family,
+                layer_ids=model_layer_ids,
+            )
+            for family in families
+        )
         self.is_mxfp8 = spec.is_mxfp8
         if self.is_mxfp8:
-            self.k_scale_buffer, self.v_scale_buffer = (
-                [x.view(torch.float8_e8m0fnu) for x in family]
-                for family in spec.views(arena, ("k_scale", "v_scale"))
-            )
+            self.k_scale_buffer, self.v_scale_buffer = scales
         self._has_draft_parts = spec.draft_part is not None
-        k_buffer, v_buffer = spec.views(arena)
         self._bind(
             arena=arena,
             sub_pool=spec.name,
@@ -316,8 +282,8 @@ class MHAView(MHAKVView):
             head_dim=spec.head_dim,
             v_head_dim=spec.v_head_dim,
             dtype=spec.kv_cache_dtype,
-            page_size=page_size,
-            entry_bytes=spec.entry_bytes(),
+            page_size=layout.page_size,
+            entry_bytes=layout.entry_bytes,
             model_layer_ids=model_layer_ids,
             start_layer=start_layer,
             end_layer=end_layer if end_layer is not None else spec.layer_num - 1,
@@ -733,50 +699,14 @@ class MHAView(MHAKVView):
             page_count, self.page_bytes
         )
 
-    # -- retraction copies, at physical ids --
-
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
-        current_platform.synchronize()
-        kv_cache_cpu = []
-        chunk_size = self.cpu_offloading_chunk_size
-        for layer_id in range(self.layer_num):
-            kv_cache_cpu.append([])
-            for i in range(0, len(indices), chunk_size):
-                chunk = indices[i : i + chunk_size]
-                kv_cache_cpu[-1].append(
-                    [
-                        family[layer_id]
-                        .view(torch.uint8)[chunk]
-                        .to("cpu", non_blocking=True)
-                        for family in self._row_buffers()
-                    ]
-                )
-        current_platform.synchronize()
-        return kv_cache_cpu
-
-    def load_cpu_copy(
-        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
-    ):
-        current_platform.synchronize()
-        chunk_size = self.cpu_offloading_chunk_size
-        for layer_id in range(self.layer_num):
-            for i in range(0, len(indices), chunk_size):
-                chunk = indices[i : i + chunk_size]
-                saved = kv_cache_cpu[layer_id][i // chunk_size]
-                assert len(saved) == len(self._row_buffers())
-                for family, cpu in zip(self._row_buffers(), saved):
-                    dst = family[layer_id].view(torch.uint8)
-                    assert cpu.shape[0] == len(chunk)
-                    dst[chunk] = cpu.to(dst.device, non_blocking=True)
-        current_platform.synchronize()
-
 
 class DraftMHAView(MHAView):
     """A fused draft runner's K and V: views of the draft parts inside every
-    slot entry of its host sub-pool, one part lane per draft layer. Ids are
-    the target's physical token ids in the host sub-pool's space; the host's
-    unit moves carry the draft bytes, so the draft has no transfer or copy of
-    its own. Its methods take the draft's model layer ids."""
+    slot entry of its host sub-pool, one part lane per draft layer, read
+    from the rows its runner (``owner``) writes in the host's unit layout.
+    Ids are the target's physical token ids in the host sub-pool's space; the
+    host's unit moves carry the draft bytes, so the draft has no transfer or
+    copy of its own. Its methods take the draft's model layer ids."""
 
     @property
     def backing_owner(self):
@@ -794,8 +724,9 @@ class DraftMHAView(MHAView):
         *,
         arena: "KVArena",
         host_spec: SubPoolSpec,
+        layout: UnitLayout,
+        owner: str,
         layer_lanes: "dict[int, int]",
-        page_size: int,
     ):
         self._has_draft_parts = True
         part = host_spec.draft_part
@@ -814,20 +745,30 @@ class DraftMHAView(MHAView):
         assert len(set(lanes)) == len(lanes) and all(
             0 <= lane < part.lane_num for lane in lanes
         ), f"draft lanes {lanes} must be distinct and within range({part.lane_num})"
-        k_views, v_views = host_spec.draft_views(arena)
+        k_buffer, v_buffer = (
+            layer_rows(
+                arena,
+                sub_pool=host_spec.name,
+                layout=layout,
+                family=family,
+                layer_ids=lanes,
+                owner=owner,
+            )
+            for family in ("k", "v")
+        )
         self.layer_lanes = dict(layer_lanes)
         self._bind(
             arena=arena,
             sub_pool=host_spec.name,
-            k_buffer=[k_views[lane] for lane in lanes],
-            v_buffer=[v_views[lane] for lane in lanes],
+            k_buffer=k_buffer,
+            v_buffer=v_buffer,
             head_num=geometry.head_num,
             head_dim=geometry.head_dim,
             v_head_dim=geometry.v_head_dim,
             # The KV dtype, not its storage: stores cast to it and view the
             # result as the storage dtype (bytes for FP8).
             dtype=geometry.kv_cache_dtype,
-            page_size=page_size,
+            page_size=layout.page_size,
             entry_bytes=host_spec.entry_bytes() // part.token_replicas,
             model_layer_ids=tuple(layer_ids),
             start_layer=start_layer,
@@ -845,14 +786,6 @@ class DraftMHAView(MHAView):
 
     def _page_envelope_info(self) -> None:
         return None
-
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
-        raise NotImplementedError("CPU offloading is unsupported for fused draft KV")
-
-    def load_cpu_copy(
-        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
-    ):
-        raise NotImplementedError("CPU offloading is unsupported for fused draft KV")
 
 
 class MHAHostLayout(msgspec.Struct, frozen=True, kw_only=True):

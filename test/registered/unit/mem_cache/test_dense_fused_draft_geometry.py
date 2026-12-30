@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.kv.layout.state import (
     MambaSubPoolSpec,
     StateView,
 )
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.layout.fused_draft import (
     FusedDraftPlacement,
 )
@@ -140,8 +141,10 @@ class TestFusedRegionConfinement(unittest.TestCase):
         swa = _swa_spec(_DTYPE)
         total = 8 * self.PS * spec.entry_bytes() + 8 * self.PS * swa.entry_bytes()
         pool = _fused_arena(total, [spec, swa], self.PS, _placement(spec.draft_part))
-        hk, hv = pool.spec("full").views(pool)
-        dk, dv = pool.spec("full").draft_views(pool)
+        hk, hv = (pool.view_rows("full", family) for family in ("k", "v"))
+        dk, dv = (
+            pool.view_rows("full", family, draft_owner(0)) for family in ("k", "v")
+        )
         return spec, pool, (hk, hv), (dk, dv)
 
     def test_host_and_draft_writes_confine_to_their_parts(self):
@@ -221,8 +224,9 @@ class TestDraftMHAView(unittest.TestCase):
         return DraftMHAView(
             arena=pool,
             host_spec=pool.spec("full"),
+            layout=pool.unit_layout("full"),
+            owner=draft_owner(0),
             layer_lanes={0: 0},
-            page_size=self.PS,
         )
 
     def test_host_page_move_carries_the_draft_bytes(self):
@@ -234,7 +238,7 @@ class TestDraftMHAView(unittest.TestCase):
         host = MHAView(
             arena=pool,
             spec=pool.spec("full"),
-            page_size=self.PS,
+            layout=pool.unit_layout("full"),
             model_layer_ids=tuple(range(pool.spec("full").layer_num)),
         )
         src_page, dst_page = 3, 5
@@ -274,8 +278,9 @@ class TestDraftMHAView(unittest.TestCase):
         dp = DraftMHAView(
             arena=pool,
             host_spec=pool.spec("full"),
+            layout=pool.unit_layout("full"),
+            owner=draft_owner(0),
             layer_lanes={0: 0},
-            page_size=self.PS,
         )
         self.assertEqual((dp.dtype, dp.store_dtype), (fp8, torch.uint8))
         # The fp8 bytes a write stores read back as the same fp8 values.
@@ -458,8 +463,10 @@ class TestFusedMLAHost(unittest.TestCase):
     def test_host_and_draft_writes_stay_byte_disjoint_within_a_slot(self):
         pool = self._pool()
         full = pool.spec("full")
-        host_views = pool.spec("full").views(pool)
-        dk, dv = pool.spec("full").draft_views(pool)
+        host_views = pool.view_rows("full", "kv")
+        dk, dv = (
+            pool.view_rows("full", family, draft_owner(0)) for family in ("k", "v")
+        )
         raw = pool.raw
         entry = full.entry_bytes()
         t = 2 * self.PS + 1  # page 2, slot 1
@@ -516,6 +523,7 @@ class TestRoutedDraftPool(CustomTestCase):
             arena=pool,
             plan=plan_stand_in(pool),
             owner="full",
+            runner=0,
             page_size=self.PS,
             lanes_by_host={"full": {0: 0}, "swa": {1: 0}},
         )
@@ -586,7 +594,9 @@ class TestRoutedDraftPool(CustomTestCase):
         )
         rows = tuple(rows)
         for name, loc, (k, v) in zip(("full", "swa"), (full, swa), values):
-            key_views, value_views = arena.spec(name).draft_views(arena)
+            key_views, value_views = (
+                arena.view_rows(name, family, draft_owner(0)) for family in ("k", "v")
+            )
             for source, buffer in ((k, key_views[0]), (v, value_views[0])):
                 base = buffer.data_ptr() - arena.raw.data_ptr()
                 stride = buffer.stride(0) * buffer.element_size()
