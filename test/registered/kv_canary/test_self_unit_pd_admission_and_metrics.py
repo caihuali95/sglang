@@ -809,6 +809,37 @@ class TestPDAdmissionSpanAndVerification(CustomTestCase):
             )
             self.assertEqual(dec_mandatory.abort_indices, [0, 1, 2])
 
+    def test_local_admission_exchange_matches_max_and_falls_back_on_overflow(self):
+        clean = AdmissionEvalResult(fail=[0, 0], unavail=[0, 0])
+        peer = [1, 0, 0, 0, 0, 0, 0, 1]
+        for width in (7, 8, 12):
+            with self.subTest(width=width):
+                exchange = mock.Mock(width=width)
+                exchange.allgather.return_value = [
+                    [0] * width,
+                    peer + [0] * (width - len(peer)),
+                ]
+                reduce = mock.Mock(return_value=peer)
+                result = reduce_and_decide_dual_run(
+                    num_reqs=2,
+                    checksum_active=True,
+                    checksum_eval=clean,
+                    canary_mode=CanaryMode.ABORT,
+                    canary_eval=clean,
+                    mandatory_canary_expectation=True,
+                    tp_cpu_group=None,
+                    all_reduce_fn=reduce,
+                    flag_exchange=exchange,
+                )
+                self.assertEqual(result.abort_indices, [0, 1])
+                self.assertEqual(result.canary_unavail, [0, 1])
+                if width < len(peer):
+                    exchange.allgather.assert_not_called()
+                    reduce.assert_called_once()
+                else:
+                    exchange.allgather.assert_called_once_with([0] * width)
+                    reduce.assert_not_called()
+
     def test_evaluate_pd_admission_marks_input_embeds_unavail(self):
         device = _device()
         full_band, _ = _make_band(device=device, kind=PoolKind.FULL, sub_pool="full")

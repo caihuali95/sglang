@@ -4045,6 +4045,7 @@ class SchedulerDisaggregationDecodeMixin:
             eligible_mask=eligible_mask,
             metrics_sink=metrics_sink,
             all_reduce_fn=all_reduce_flags,
+            flag_exchange=getattr(self, "_canary_admission_exchange", None),
         )
 
         for i in decision.log_indices:
