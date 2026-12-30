@@ -199,8 +199,8 @@ class Observability(msgspec.Struct):
     kv_canary: A[
         str,
         Arg(
-            help="KV cache canary mode (NVIDIA CUDA only). 'none' disables checks (default). 'log' reports violations and continues serving. 'raise' raises an error when a violation is reported.",
-            choices=["none", "log", "raise"],
+            help="KV cache canary mode (NVIDIA CUDA only). 'none' disables checks (default). 'log' reports violations and continues serving. 'raise' raises an error when a violation is reported. 'abort' aborts corrupted requests at PD decode admission before caching or streaming while logging late post-admission violations.",
+            choices=["none", "log", "raise", "abort"],
         ),
     ] = "none"
     kv_canary_real_data: str = "none"

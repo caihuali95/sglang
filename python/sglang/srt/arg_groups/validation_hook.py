@@ -712,7 +712,7 @@ def check_server_args(server_args: Any):
 
     if cfg.kv_canary_sweep_interval > 0 and cfg.kv_canary == "none":
         raise ValueError(
-            "--kv-canary-sweep-interval requires --kv-canary in {log, raise}"
+            "--kv-canary-sweep-interval requires --kv-canary in {log, raise, abort}"
         )
 
     check_watermark_server_args(server_args)

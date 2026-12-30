@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Optional, Sequence
 import msgspec
 
 from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
-from sglang.srt.kv_canary.config import HOST_POOL_INCOMPATIBILITY
+from sglang.srt.kv_canary.config import HOST_POOL_INCOMPATIBILITY, CanaryMode
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage, _routed_role_views
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.memory.views import label_routing, label_view_spec
@@ -63,6 +63,7 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
     pp_size: int = 1
     enable_kv_cache_sharding: bool = False
     enable_megakernel: bool = False
+    enable_int8_mamba_checkpoint: bool = False
     speculative_algorithm: Optional[str] = None
     speculative_eagle_topk: Optional[int] = None
     speculative_adaptive: bool = False
@@ -72,10 +73,12 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
     chunked_prefill_size: Optional[int] = None
     disaggregation_mode: str = "null"
     enable_pd_role_switch: bool = False
+    disaggregation_transfer_backend: str = "mooncake"
     decode_retraction_backup: Optional[str] = None
     decode_host_receive_threshold: float = 1.0
     real_kv_hash_mode: RealKvHashMode = RealKvHashMode.NONE
     fold_v_into_fingerprint: bool = False
+    canary_mode: CanaryMode = CanaryMode.LOG
 
     @classmethod
     def from_runtime(cls, *, canary: CanaryConfig, runner) -> CanaryGateConfig:
@@ -124,6 +127,7 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
             pp_size=get_parallel().pp_size,
             enable_kv_cache_sharding=get_parallel().enable_kv_cache_sharding,
             enable_megakernel=get_exec().kernel.enable_megakernel,
+            enable_int8_mamba_checkpoint=get_exec().mamba.enable_int8_mamba_checkpoint,
             speculative_algorithm=spec.speculative_algorithm,
             speculative_eagle_topk=spec.speculative_eagle_topk,
             speculative_adaptive=bool(spec.speculative_adaptive),
@@ -133,10 +137,12 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
             chunked_prefill_size=get_schedule().chunked_prefill_size,
             disaggregation_mode=disagg.disaggregation_mode,
             enable_pd_role_switch=disagg.enable_pd_role_switch,
+            disaggregation_transfer_backend=disagg.disaggregation_transfer_backend,
             decode_retraction_backup=disagg.disaggregation_decode_retraction_backup,
             decode_host_receive_threshold=disagg.disaggregation_decode_host_receive_threshold,
             real_kv_hash_mode=canary.real_kv_hash_mode,
             fold_v_into_fingerprint=canary.fold_v_into_fingerprint,
+            canary_mode=canary.mode,
         )
 
 
@@ -173,6 +179,11 @@ _BOOL_CONFIG_RULES: tuple[tuple[str, str], ...] = (
     (
         "enable_megakernel",
         "--enable-megakernel: its kernels write KV unchecked",
+    ),
+    (
+        "enable_int8_mamba_checkpoint",
+        "--enable-int8-mamba-checkpoint: quantized recurrent checkpoints are "
+        "not supported with KV canary",
     ),
 )
 
@@ -379,6 +390,18 @@ def _config_refusals(config: CanaryGateConfig) -> list[str]:
         or config.decode_retraction_backup == "host_pool"
     ):
         reasons.append(HOST_POOL_INCOMPATIBILITY)
+    if (
+        config.disaggregation_mode != "null"
+        and config.disaggregation_transfer_backend == "mori"
+    ):
+        reasons.append(
+            "--disaggregation-transfer-backend mori is not qualified with KV canary"
+        )
+    if config.disaggregation_mode != "null" and config.pp_size > 1:
+        reasons.append(
+            "PD disaggregation with pipeline parallelism (--pp-size > 1) is not "
+            "qualified with KV canary"
+        )
     reasons.extend(_spec_refusals(config))
     return reasons
 
@@ -475,6 +498,11 @@ def _pool_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
         if any(label_view_spec(leaf).rows != "separate_kv" for leaf in leaves):
             reasons.append("sliding-window attention over MLA has no complete row view")
     elif pairs:
+        if config.canary_mode is CanaryMode.ABORT:
+            reasons.append(
+                "hybrid linear attention with --kv-canary abort: recurrent-state "
+                "verification is not wired yet"
+            )
         reasons.extend(
             _untested_with("hybrid linear attention", config=config, pp=True, spec=True)
         )

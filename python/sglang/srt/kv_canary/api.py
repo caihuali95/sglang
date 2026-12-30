@@ -48,6 +48,11 @@ def install_canary(
         pool=model_runner.token_to_kv_pool,
         config=CanaryGateConfig.from_runtime(canary=config, runner=model_runner),
     )
+    if (
+        config.mode is CanaryMode.ABORT
+        and model_runner.req_to_token_pool.holds_state_slots
+    ):
+        raise RuntimeError("kv-canary: abort requires recurrent-state verification")
     perturb_config = PerturbConfig.from_env()
     device = torch.device(model_runner.device)
     # EAGLE draft worker pools rotate input_ids so slot ``p`` stores K/V for the token at position ``p+1``;

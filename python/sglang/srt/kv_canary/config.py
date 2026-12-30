@@ -29,13 +29,14 @@ class CanaryMode(str, Enum):
     NONE = "none"
     LOG = "log"
     RAISE = "raise"
+    ABORT = "abort"
 
 
 def _parse_canary_mode() -> CanaryMode:
     mode_raw = get_observability().kv_canary.strip().lower()
-    if mode_raw not in ("none", "log", "raise"):
+    if mode_raw not in ("none", "log", "raise", "abort"):
         raise ValueError(
-            f"kv-canary: kv_canary must be one of none/log/raise, got {mode_raw!r}"
+            f"kv-canary: kv_canary must be one of none/log/raise/abort, got {mode_raw!r}"
         )
     return CanaryMode(mode_raw)
 
