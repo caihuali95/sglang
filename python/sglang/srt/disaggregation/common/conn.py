@@ -790,7 +790,7 @@ class CommonKVManager(BaseKVManager):
     def _kv_shard_peer_mismatch(self, dst_attn_tp_size: int) -> Optional[str]:
         """Why a decode peer cannot pair with this prefill, if it cannot. Every
         prefill rank checks it, not only the state peer, so it holds even
-        without the decode-side assert in ``_resolve_rank_mapping``."""
+        without the decode-side check in ``_resolve_rank_mapping``."""
         if dst_attn_tp_size == self.state_tp_size:
             return None
         return (
@@ -2272,7 +2272,11 @@ class CommonKVManager(BaseKVManager):
 
     def try_ensure_parallel_info(self, bootstrap_addr: str) -> bool:
         """Single non-blocking attempt to fetch and cache prefill parallel info.
-        Returns True if info is available (cached or freshly fetched)."""
+        Returns True if info is available (cached or freshly fetched), and
+        False while the prefill gives no answer.
+
+        A permanent mismatch raises PeerIncompatibilityError before caching.
+        Any other error propagates."""
         if bootstrap_addr in self.prefill_info_table:
             return True
 
@@ -2300,23 +2304,20 @@ class CommonKVManager(BaseKVManager):
             logger.error(f"Error fetching prefill server info from bootstrap: {e}")
             return False
 
-        # Sanity checks
         if info.watermark_policy != self.kv_args.watermark_policy:
-            logger.error("Watermark policy mismatch with prefill %s", bootstrap_addr)
-            return False
-        # A mismatched prefill fails only the requests routed to it: in a
-        # router pool, raising here would take down this whole decode.
+            raise PeerIncompatibilityError(
+                f"Watermark policy mismatch with prefill {bootstrap_addr}"
+            )
         if (
             info.transfer_backend is not None
             and info.transfer_backend != self.transfer_backend
         ):
-            logger.error(
+            raise PeerIncompatibilityError(
                 f"Transfer backend mismatch: prefill server {bootstrap_addr} uses "
                 f"{info.transfer_backend}, but decode server uses "
                 f"{self.transfer_backend}. Both servers must use the same "
                 f"--disaggregation-transfer-backend value."
             )
-            return False
         remote_versions = decode_route_versions(
             header_vers=info.header_vers, transport_vers=info.transport_vers
         )
@@ -2324,16 +2325,15 @@ class CommonKVManager(BaseKVManager):
             local=self.supported_versions, remote=remote_versions
         )
         if versions is None:
-            logger.error(
+            raise PeerIncompatibilityError(
                 f"No common PD wire version: prefill server {bootstrap_addr} speaks "
                 f"{remote_versions}, decode speaks {self.supported_versions} "
                 f"(Header Ver -> Transport Ver range). Upgrade the older server."
             )
-            return False
         info.header_ver, info.transport_ver = versions
 
         if info.page_size is not None and info.page_size != self.kv_args.page_size:
-            raise RuntimeError(
+            raise PeerIncompatibilityError(
                 f"Page size mismatch: prefill server has page_size={info.page_size}, "
                 f"but decode server has page_size={self.kv_args.page_size}. "
                 f"Both servers must use the same --page-size value."
@@ -2343,7 +2343,7 @@ class CommonKVManager(BaseKVManager):
             info.kv_cache_dtype is not None
             and info.kv_cache_dtype != self.kv_cache_dtype_str
         ):
-            raise RuntimeError(
+            raise PeerIncompatibilityError(
                 f"KV cache dtype mismatch: prefill server has kv_cache_dtype={info.kv_cache_dtype}, "
                 f"but decode server has kv_cache_dtype={self.kv_cache_dtype_str}. "
                 f"Both servers must use the same --kv-cache-dtype value."
@@ -2363,7 +2363,7 @@ class CommonKVManager(BaseKVManager):
         ):
             # Only the NVFP4 page-row main KV has a head-sliced sender; dense KV
             # state is a compacted layer list with no per-head split.
-            raise RuntimeError(
+            raise PeerIncompatibilityError(
                 "MiniMax sparse PD with different attention TP sizes needs the "
                 "NVFP4 page-row KV pool and no dense layers: "
                 f"prefill={info.attn_tp_size}, decode={self.attn_tp_size}."
@@ -2374,7 +2374,7 @@ class CommonKVManager(BaseKVManager):
             and self.kv_layout is not None
             and info.kv_layout != self.kv_layout
         ):
-            raise RuntimeError(
+            raise PeerIncompatibilityError(
                 f"KV layout mismatch: prefill server has kv_layout={info.kv_layout}, "
                 f"but decode server has kv_layout={self.kv_layout}. Both servers "
                 f"must use the same --dsv4-attn-backend and SGLANG_DSV4_KV_LAYOUT."
@@ -2392,7 +2392,7 @@ class CommonKVManager(BaseKVManager):
                     if (local_layout or {}).get(key)
                     != (info.dsv41_spec_layout or {}).get(key)
                 )
-                raise RuntimeError(
+                raise PeerIncompatibilityError(
                     "DeepSeek-V4.1 DSpark PD layout mismatch "
                     f"({', '.join(mismatched_fields)}): both servers must "
                     "enable DSpark with the same block size and target/draft KV "
@@ -2409,7 +2409,7 @@ class CommonKVManager(BaseKVManager):
                 info.attn_tp_size != self.attn_tp_size
                 and not decode_tp_size_aligns_prefill_world_size
             ):
-                raise RuntimeError(
+                raise PeerIncompatibilityError(
                     "DeepSeek-V4.1 DSpark PD requires the same TP size on both "
                     "servers (including prefill CP ranks for MLA)"
                 )
@@ -2420,7 +2420,7 @@ class CommonKVManager(BaseKVManager):
             and self.spec_kv_layout is not None
             and info.spec_kv_layout != self.spec_kv_layout
         ):
-            raise RuntimeError(
+            raise PeerIncompatibilityError(
                 f"Speculative KV layout mismatch: prefill server has "
                 f"spec_kv_layout={info.spec_kv_layout}, but decode server has "
                 f"spec_kv_layout={self.spec_kv_layout}. DSpark and DFLASH decode "
@@ -2442,7 +2442,7 @@ class CommonKVManager(BaseKVManager):
                 if st in (StateType.BLOCK_SCALE, StateType.BLOCK_SCALE_SWA)
             ]
             if block_scale_states:
-                raise RuntimeError(
+                raise PeerIncompatibilityError(
                     "PD Disaggregation does NOT support different attention TP "
                     "sizes with a block-scaled (MXFP8/FP4) KV cache: prefill attn_tp_size="
                     f"{info.attn_tp_size}, decode attn_tp_size={self.attn_tp_size}, "
@@ -2457,12 +2457,12 @@ class CommonKVManager(BaseKVManager):
                     "PD decode DCP requires an MLA or hybrid-MLA KV pool."
                 )
             if info.attn_cp_size != 1:
-                raise RuntimeError(
+                raise PeerIncompatibilityError(
                     "PD decode DCP currently requires prefill attention CP=1, "
                     f"got {info.attn_cp_size}."
                 )
             if info.enable_kv_cache_sharding:
-                raise RuntimeError(
+                raise PeerIncompatibilityError(
                     "PD decode DCP does not support a prefill with "
                     "--enable-kv-cache-sharding."
                 )
@@ -2476,14 +2476,23 @@ class CommonKVManager(BaseKVManager):
     def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
-        # TP rank mapping
+        # TP rank mapping. Unequal attention TP sizes map ranks by their ratio,
+        # so one size must divide the other.
+        small, large = sorted((self.attn_tp_size, info.attn_tp_size))
+        if small <= 0 or large % small:
+            raise PeerIncompatibilityError(
+                "Attention TP sizes must be positive and one must divide the other: "
+                f"prefill attn_tp_size={info.attn_tp_size}, decode "
+                f"attn_tp_size={self.attn_tp_size}."
+            )
         if info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
             # KV pages striped over the registered TP ranks (MLA attn-TP, or CP-TP
             # group sharing's CP ranks): pull from all (None marks every real sender).
-            assert self.attn_tp_size == info.attn_tp_size, (
-                "KV cache sharding requires equal prefill/decode attn TP "
-                f"sizes, got prefill={info.attn_tp_size} decode={self.attn_tp_size}"
-            )
+            if self.attn_tp_size != info.attn_tp_size:
+                raise PeerIncompatibilityError(
+                    "KV cache sharding requires equal prefill/decode attn TP "
+                    f"sizes, got prefill={info.attn_tp_size} decode={self.attn_tp_size}"
+                )
             target_tp_rank = None
             target_tp_ranks = list(range(info.attn_tp_size))
             required_dst_info_num = self.attn_tp_size
@@ -2556,9 +2565,10 @@ class CommonKVManager(BaseKVManager):
                 required_prefill_response_num *= info.attn_cp_size // self.attn_cp_size
 
         # PP rank mapping — decode pp size should be equal to prefill pp size or 1
-        assert self.pp_size == info.pp_size or self.pp_size == 1, (
-            f"Decode pp size ({self.pp_size}) should be equal to prefill pp size ({info.pp_size}) or 1",
-        )
+        if self.pp_size != info.pp_size and self.pp_size != 1:
+            raise PeerIncompatibilityError(
+                f"Decode pp size ({self.pp_size}) should be equal to prefill pp size ({info.pp_size}) or 1"
+            )
         if info.pp_size == self.pp_size:
             target_pp_ranks = [self.pp_rank]
         else:
@@ -3816,9 +3826,16 @@ class CommonKVReceiver(BaseKVReceiver):
             mgr.update_status(bootstrap_room, KVPoll.Failed)
             self.conclude_state = KVPoll.Failed
             return
-        self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(self.bootstrap_room)
         self.kv_mgr.prefill_response_tracker.setdefault(self.bootstrap_room, set())
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
+        # Published last, under the lock the heartbeat purges a lost prefill's
+        # rooms with. A purge before this misses the room, which the tracker
+        # then holds for the next one; a purge after it finds the room with its
+        # status, and fails it.
+        with self.kv_mgr.connection_lock:
+            self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(
+                self.bootstrap_room
+            )
 
     def init(self, prefill_dp_rank: int):
         if self.conclude_state == KVPoll.Failed:
@@ -4363,9 +4380,14 @@ class CommonKVReceiver(BaseKVReceiver):
                 self.kv_mgr._dropped_aux_rooms.discard(self.bootstrap_room)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
-        self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
-            self.bootstrap_room
-        )
+        with self.kv_mgr.connection_lock:
+            # The heartbeat may have dropped the address already. Its last
+            # room takes it along, so a prefill that never returns leaves none.
+            rooms = self.kv_mgr.addr_to_rooms_tracker.get(self.bootstrap_addr)
+            if rooms is not None:
+                rooms.discard(self.bootstrap_room)
+                if not rooms:
+                    del self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr]
         self._sent_metadata = None  # the KV indices: the room is not bound again
         if self.kv_mgr.defer_decode_allocation:
             self._owns_bootstrap_room = False
@@ -4381,12 +4403,12 @@ class CommonKVReceiver(BaseKVReceiver):
             is_from_another_rank=failure_reason is None,
         )
 
-    def abort(self):
+    def abort(self, reason: str = ABORT_REASON_REQUEST):
         if not self._owns_bootstrap_room:
             self.conclude_state = KVPoll.Failed
             return
         if self.conclude_state != KVPoll.Failed:
-            self.kv_mgr.record_failure(self.bootstrap_room, "Aborted by AbortReq.")
+            self.kv_mgr.record_failure(self.bootstrap_room, reason)
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
             self.conclude_state = KVPoll.Failed
         self.ensure_abort_notified()

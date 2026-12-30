@@ -190,7 +190,7 @@ class FakeKVReceiver(BaseKVReceiver):
     def failure_exception(self):
         raise Exception("Fake KVReceiver Exception")
 
-    def abort(self):
+    def abort(self, reason: str = "Aborted"):
         self.conclude_state = KVPoll.Failed
 
     def ensure_abort_notified(self, *, force_arm: bool = False) -> None:
