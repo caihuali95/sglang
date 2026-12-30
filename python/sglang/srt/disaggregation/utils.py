@@ -2214,6 +2214,11 @@ def setup_state_kv_args(
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 
+    # Both prefill and decode use this registration path. Peers cannot
+    # negotiate the meaning of an extra part yet.
+    if not isinstance(storage, StaticKVStorage) and storage.plan.extra_parts:
+        raise ValueError("Disaggregation does not support extra KV parts.")
+
     kv_args.state_types = []
     kv_args.dsa_index_k_token_bytes = None
     kv_args.state_sub_pools = []
