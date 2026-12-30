@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Iterable, Optional
+from typing import Any, Dict, FrozenSet, Iterable, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
@@ -18,6 +18,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution, resolution_resul
 from sglang.srt.configs.hybrid_arch import mambaish_config, tracks_exact_state_depth
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.kv.layout.unit import LAYER_MAJOR, TOKEN_MAJOR
 from sglang.srt.mem_cache.kv_cache_dtype import (
     _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE,
     KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW,
@@ -1147,10 +1148,53 @@ def _validate_unified_memory_dcp(server_args: Any) -> None:
     )
 
 
-# Unified-memory backends that carry v_head_dim through to the kernel, so a
-# V row narrower than K (MiMoV2: 192 / 128) reads correctly. FlashInfer's
-# paged_kv_t compiles ONE head_dim for both; trtllm_mha refuses unequal dims.
-ASYMMETRIC_KV_BACKENDS = frozenset({"triton", "fa3", "fa4"})
+# The kinds of rows a unified token sub-pool holds, as its attention readers
+# take them (`unified_kv_kinds`).
+MHA_ROWS = "mha"  # K and V rows of one width, read by full attention
+WINDOW_ROWS = "window"  # the same, read by sliding-window attention
+ASYMMETRIC_ROWS = "mha_asymmetric"  # V rows narrower than K (MiMoV2: 192 / 128)
+MLA_ROWS = "mla"  # one latent row per layer; V is its prefix
+DSA_ROWS = "dsa"  # latent rows in a row format, beside an indexer's keys
+
+_TOKEN_MAJOR_ONLY = frozenset({TOKEN_MAJOR})
+_LAYER_MAJOR_ONLY = frozenset({LAYER_MAJOR})
+_MHA_READERS = ("triton", "fa3", "fa4", "flashinfer", "trtllm_mha")
+
+# The page layouts (`kv/layout/unit.py`) whose rows of each kind an attention
+# backend reads, by resolved backend id. A layout is admitted for a backend only
+# once every reader and writer it runs on such pages passes.
+PAGE_LAYOUT_READERS: Dict[str, Dict[str, FrozenSet[str]]] = {
+    MHA_ROWS: dict.fromkeys(_MHA_READERS, _TOKEN_MAJOR_ONLY),
+    # Every sliding-window model holds MHA rows too, so this entry only narrows
+    # them: it refuses a backend whose sliding-window readers do not take a
+    # layout its full-attention readers do.
+    WINDOW_ROWS: dict.fromkeys(_MHA_READERS, _TOKEN_MAJOR_ONLY),
+    # Only these carry v_head_dim through to the kernel: FlashInfer's paged_kv_t
+    # compiles one head_dim for K and V, and trtllm_mha refuses unequal dims.
+    ASYMMETRIC_ROWS: dict.fromkeys(("triton", "fa3", "fa4"), _TOKEN_MAJOR_ONLY),
+    MLA_ROWS: dict.fromkeys(
+        ("triton", "fa3", "trtllm_mla", "flashinfer", "cutedsl_mla", "flashmla"),
+        _TOKEN_MAJOR_ONLY,
+    ),
+    # Only dsa's flashmla_kv kernels read the row format; the dense MLA backends
+    # a DSA model may select are admitted as the MLA ones are.
+    DSA_ROWS: dict.fromkeys(
+        ("triton", "fa3", "trtllm_mla", "flashinfer", "cutedsl_mla", "flashmla", "dsa"),
+        _LAYER_MAJOR_ONLY,
+    ),
+}
+
+
+def _readers(kind: str, layout: str) -> list:
+    """The backends that read ``kind`` rows from ``layout`` pages."""
+    return sorted(
+        backend
+        for backend, layouts in PAGE_LAYOUT_READERS[kind].items()
+        if layout in layouts
+    )
+
+
+ASYMMETRIC_KV_BACKENDS = frozenset(_readers(ASYMMETRIC_ROWS, TOKEN_MAJOR))
 
 
 def draft_rows_refusal(
@@ -1240,37 +1284,16 @@ def handle_page_major_kv_layout(server_args: Any):
         "--enable-page-major-kv-layout."
     )
     model_config = model_config_of(server_args)
-    # Allow-list. Every backend below reads through the `RunnerIds`, so what
-    # gates one is only whether its kernels address the per-layer views by
-    # their strides (the slot stride is the whole entry, not one row):
-    #   * MLA models: the full paged MLA family, incl. flashmla (ps=64
-    #     snap).
-    #   * MHA/SWA models: fa3 / fa4 / flashinfer / trtllm_mha alongside
-    #     Triton. fa4 is the fa3 class.
-    #   * MHA/SWA models with asymmetric K/V rows: only the backends that
-    #     carry v_head_dim through to the kernel (ASYMMETRIC_KV_BACKENDS).
-    # Names are the RESOLVED ids from attention_backends_of.
     if use_mla_backend(server_args):
-        allowed_full = {
-            "triton",
-            "fa3",
-            "trtllm_mla",
-            "flashinfer",
-            "cutedsl_mla",
-            "flashmla",
-        }
-        if _validate_unified_sparse_attention(cfg, model_config):
-            allowed_full.add("dsa")
-    elif model_config.has_asymmetric_kv:
-        allowed_full = set(ASYMMETRIC_KV_BACKENDS)
+        sparse = _validate_unified_sparse_attention(cfg, model_config)
+        kinds = (DSA_ROWS,) if sparse else (MLA_ROWS,)
+        layout = LAYER_MAJOR if sparse else TOKEN_MAJOR
     else:
-        allowed_full = {
-            "triton",
-            "fa3",
-            "fa4",
-            "flashinfer",
-            "trtllm_mha",
-        }
+        kinds = (ASYMMETRIC_ROWS,) if model_config.has_asymmetric_kv else (MHA_ROWS,)
+        if model_config.is_hybrid_swa:
+            kinds += (WINDOW_ROWS,)
+        layout = TOKEN_MAJOR
+    allowed_full = set.intersection(*(set(_readers(k, layout)) for k in kinds))
     from sglang.srt.layers.attention.attention_registry import (
         PAGE_MAJOR_KV_LAYOUT_BACKENDS,
     )
