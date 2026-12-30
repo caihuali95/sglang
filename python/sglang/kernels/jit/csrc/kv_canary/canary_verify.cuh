@@ -18,8 +18,10 @@ namespace sglang {
 
 namespace canary {
 
-constexpr uint32_t kVerifyBlockSize = 512;
-constexpr uint32_t kPersistentBlocks = 64;
+// Two warps per block give the wide KV fold more registers per thread
+// at the same launch bounds. Keep the total number of workers unchanged.
+constexpr uint32_t kVerifyBlockSize = 2 * device::kWarpThreads;
+constexpr uint32_t kPersistentBlocks = (148 * 128) / kVerifyBlockSize;
 
 struct VerifyKernelParams {
   // Label rows this launch verifies. Read-only.
@@ -66,7 +68,15 @@ struct VerifyKernelParams {
 SGL_DEVICE int64_t read_physical_slot(const VerifyKernelParams& p, const int64_t* row, int64_t local) {
   const int64_t relative = row[2] + local;
   const int64_t unit = p.address_page_size;
-  if (relative < 0 || row[0] < 0 || row[1] > p.storage_size || relative / unit >= row[1] - row[0]) return kUnboundRow;
+  if (relative < 0 || row[0] < 0 || row[1] > p.storage_size) return kUnboundRow;
+  if (unit == 1) {
+    if (relative >= row[1] - row[0]) return kUnboundRow;
+    const int64_t index = row[0] + relative;
+    const int64_t slot = p.wide_ids ? static_cast<const int64_t*>(p.verify_slot_indices)[index]
+                                    : static_cast<const int32_t*>(p.verify_slot_indices)[index];
+    return slot >= p.first_slot && slot < p.slot_limit ? slot : kUnboundRow;
+  }
+  if (relative / unit >= row[1] - row[0]) return kUnboundRow;
   const int64_t index = row[0] + relative / unit;
   const int64_t block = p.wide_ids ? static_cast<const int64_t*>(p.verify_slot_indices)[index]
                                    : static_cast<const int32_t*>(p.verify_slot_indices)[index];
@@ -78,7 +88,8 @@ SGL_DEVICE int64_t read_physical_slot(const VerifyKernelParams& p, const int64_t
 // CHECK_FINGERPRINT: compare each row's fingerprint with its bytes. Off for the head
 // pass, which runs before this forward's tail seals the rows it stamped.
 template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool CHECK_FINGERPRINT, bool COMPACT>
-__global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ p) {
+__global__
+__launch_bounds__(kVerifyBlockSize, 8) void canary_verify_kernel(const VerifyKernelParams __grid_constant__ p) {
   const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t stride = gridDim.x * blockDim.x;
 
@@ -212,15 +223,25 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
     }
   }
 
-  // Warp-size-agnostic reduction: device::warp::reduce_sum performs a width-kWarpThreads (32) xor
-  // all-reduce, so each 32-lane sub-group gets its own total with its own lane-0 leader. Correct on
-  // both CUDA (warp=32) and ROCm wave64 (two 32-lane sub-groups per wavefront); a hand-rolled
-  // __shfl_down over the full wavefront would cross the 32-lane boundary on wave64.
+  // Warp-size-agnostic block reduction so each CTA emits at most 1 atomicAdd
+  // to slot_run_counter instead of one per 32-lane sub-group.
+  constexpr uint32_t kNumSubgroups = kVerifyBlockSize / device::kWarpThreads;
+  __shared__ uint32_t s_subgroup_counts[kNumSubgroups];
   const uint32_t warp_active_count = device::warp::reduce_sum<device::kWarpThreads>(local_active_count);
-  const bool is_subgroup_leader = (threadIdx.x % device::kWarpThreads) == 0u;
-  if (is_subgroup_leader && warp_active_count != 0u) {
-    atomicAdd(
-        reinterpret_cast<unsigned long long*>(p.slot_run_counter), static_cast<unsigned long long>(warp_active_count));
+  const uint32_t subgroup_id = threadIdx.x / device::kWarpThreads;
+  if ((threadIdx.x % device::kWarpThreads) == 0u) {
+    s_subgroup_counts[subgroup_id] = warp_active_count;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    uint32_t block_total = 0u;
+    for (uint32_t i = 0; i < kNumSubgroups; ++i) {
+      block_total += s_subgroup_counts[i];
+    }
+    if (block_total != 0u) {
+      atomicAdd(
+          reinterpret_cast<unsigned long long*>(p.slot_run_counter), static_cast<unsigned long long>(block_total));
+    }
   }
 }
 
@@ -368,5 +389,4 @@ struct CanaryVerifyKernel {
 };
 
 }  // namespace canary
-
 }  // namespace sglang

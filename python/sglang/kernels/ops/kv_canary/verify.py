@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 CANARY_SLOT_BYTES: Final[int] = LABEL_BYTES
+_INT32_MAX: Final[int] = 2**31 - 1
 
 
 class CanaryPass(IntEnum):
@@ -131,6 +132,18 @@ class RealKvSource:
             raise ValueError(
                 f"kv-canary: RealKvSource.num_segments must be >= 1, got {self.num_segments}"
             )
+        for field_name, value in (
+            ("page_size", self.page_size),
+            ("token_stride_bytes", self.token_stride_bytes),
+            ("read_bytes_per_segment", self.read_bytes_per_segment),
+            ("num_segments", self.num_segments),
+            ("segment_stride_bytes", self.segment_stride_bytes),
+        ):
+            if value < 0 or value > _INT32_MAX:
+                raise ValueError(
+                    f"kv-canary: RealKvSource.{field_name} must fit in int32 [0, {_INT32_MAX}], "
+                    f"got {value}"
+                )
         segment_bytes = self.page_size * self.token_stride_bytes
         if self.num_segments > 1 and (
             self.segment_stride_bytes % 16 != 0

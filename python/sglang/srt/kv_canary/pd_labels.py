@@ -31,8 +31,11 @@ if TYPE_CHECKING:
 
 
 # Names the label rows a band registers: one row per slot, which the head
-# stamps and the tail seals. Change it whenever what a peer writes changes.
-_LABEL_FORMAT = "kv_canary.v2"
+# stamps and the tail seals. Change a format version whenever the bytes written
+# under that recipe change; identity-only rows retain v2 while the updated
+# real-KV fingerprint uses v3 so mixed-version peers fail closed.
+_IDENTITY_LABEL_FORMAT = "kv_canary.v2"
+_REAL_DATA_LABEL_FORMAT = "kv_canary.v3"
 
 _BAND_STATE_TYPES = {
     PoolKind.FULL: StateType.KV_CANARY,
@@ -45,12 +48,12 @@ _BAND_PAGE_SCOPES = {
 
 # A draft with a different V recipe appends its own suffix after this marker.
 _WITH_DRAFT = "+draft"
-_NONE_KEY = f"{_LABEL_FORMAT}.{RealKvHashMode.NONE.name.lower()}"
+_NONE_KEY = f"{_IDENTITY_LABEL_FORMAT}.{RealKvHashMode.NONE.name.lower()}"
 _VALID_BASE_KEYS = frozenset(
     {
         _NONE_KEY,
         *(
-            f"{_LABEL_FORMAT}.{mode.name.lower()}.{halves}"
+            f"{_REAL_DATA_LABEL_FORMAT}.{mode.name.lower()}.{halves}"
             for mode in (RealKvHashMode.PARTIAL, RealKvHashMode.ALL)
             for halves in ("k", "kv")
         ),
@@ -63,7 +66,7 @@ def _label_wire_key(mode: RealKvHashMode, band: CanaryBand) -> str:
     if mode is RealKvHashMode.NONE:
         return _NONE_KEY
     halves = "kv" if band.fingerprints_v else "k"
-    return f"{_LABEL_FORMAT}.{mode.name.lower()}.{halves}"
+    return f"{_REAL_DATA_LABEL_FORMAT}.{mode.name.lower()}.{halves}"
 
 
 def labels_alike_on_every_rank(wire_key: str, *, replicated_rows: bool) -> bool:

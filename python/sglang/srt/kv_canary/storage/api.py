@@ -46,6 +46,19 @@ class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
     first_slot: int = 1
     swa_index_lut: Optional[torch.Tensor] = None
 
+    def __post_init__(self) -> None:
+        if not self.real_kv_sources:
+            return
+        label_slots = num_label_rows(self.labels)
+        for source in self.real_kv_sources:
+            source_slots = int(source.tensor.shape[0]) * source.page_size
+            if source_slots < label_slots:
+                raise ValueError(
+                    f"kv-canary: RealKvSource covers {source_slots} slots "
+                    f"(pages={source.tensor.shape[0]} x page_size={source.page_size}), "
+                    f"fewer than {label_slots} label rows"
+                )
+
     def resolve_rows(self, ids: torch.Tensor) -> torch.Tensor:
         """Resolve full slots for warmup and fault injection outside a forward."""
         return resolve_rows(

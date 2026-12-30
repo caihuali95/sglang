@@ -14,7 +14,9 @@ from sglang.kernels.ops.kv_canary.consts import (
     splitmix64,
 )
 from sglang.kernels.ops.kv_canary.verify import (
+    CANARY_SLOT_BYTES,
     CanaryLaunchTag,
+    RealKvSource,
     VerifyOrWriteContext,
     launch_canary_verify_kernel,
 )
@@ -686,13 +688,18 @@ def _token_bytes(view, slot: int) -> list[bytes]:
 
 def _fold_by_hand(sources: list[bytes]) -> int:
     """The fingerprint's definition: each source's bytes as little-endian 8-byte
-    words folded with splitmix64, then the sources folded in order."""
+    words folded across 8 independent splitmix64 lanes by word index mod 8, then
+    lane-combined and folded across sources in order."""
     acc = 0
     for raw in sources:
-        source_hash = 0
-        for start in range(0, len(raw), 8):
+        lanes = [0] * 8
+        for w, start in enumerate(range(0, len(raw), 8)):
             word = int.from_bytes(raw[start : start + 8], "little")
-            source_hash = splitmix64(source_hash ^ word)
+            lane = w & 7
+            lanes[lane] = splitmix64(lanes[lane] ^ word)
+        source_hash = splitmix64(lanes[0])
+        for k in range(1, 8):
+            source_hash = splitmix64(source_hash ^ lanes[k])
         acc = splitmix64(acc ^ source_hash)
     return acc
 
@@ -852,6 +859,58 @@ def _segmented_cases(device) -> list[_SegmentedCase]:
             change_later_segment=change_key_tail,
         ),
     ]
+
+
+class TestBandAndSourceBounds(CustomTestCase):
+    def test_band_rejects_short_real_kv_source_and_allows_empty_sources(self):
+        """Every attached RealKvSource must cover at least num_label_rows slots."""
+        from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
+
+        labels = torch.zeros(16, CANARY_SLOT_BYTES, dtype=torch.uint8)
+        CanaryBand(
+            kind=PoolKind.FULL,
+            labels=labels,
+            real_kv_sources=(),
+            kv_token_id_vs_position_offset=0,
+        )
+        short_source = RealKvSource(
+            tensor=torch.zeros(3, 64, dtype=torch.uint8),
+            page_size=4,
+            token_stride_bytes=16,
+            read_bytes_per_segment=16,
+        )
+        with self.assertRaisesRegex(ValueError, "fewer than 16 label rows"):
+            CanaryBand(
+                kind=PoolKind.FULL,
+                labels=labels,
+                real_kv_sources=(short_source,),
+                kv_token_id_vs_position_offset=0,
+            )
+        exact_source = RealKvSource(
+            tensor=torch.zeros(4, 64, dtype=torch.uint8),
+            page_size=4,
+            token_stride_bytes=16,
+            read_bytes_per_segment=16,
+        )
+        band = CanaryBand(
+            kind=PoolKind.FULL,
+            labels=labels,
+            real_kv_sources=(exact_source,),
+            kv_token_id_vs_position_offset=0,
+        )
+        self.assertEqual(len(band.real_kv_sources), 1)
+
+    def test_real_kv_source_rejects_int32_abi_overflow(self):
+        """RealKvSource validates signed 32-bit descriptor bounds up front."""
+        with self.assertRaisesRegex(ValueError, "must fit in int32"):
+            RealKvSource(
+                tensor=torch.zeros(1, 16, dtype=torch.uint8),
+                page_size=1,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
+                num_segments=2,
+                segment_stride_bytes=2**31,
+            )
 
 
 if __name__ == "__main__":

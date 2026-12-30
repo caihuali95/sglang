@@ -546,8 +546,24 @@ def check_state_wire(
     decode_wire: Optional[List[List[Optional[str]]]],
 ) -> None:
     """Refuse peers whose state entries cannot pair by position; a prefill
-    window tail may be longer than the decode's, never shorter."""
-    if prefill_wire is None or decode_wire is None or prefill_wire == decode_wire:
+    window tail may be longer than the decode's, never shorter.
+
+    Protected canary routes require positive versioned agreement from both peers:
+    missing peer metadata (``None``) and mixed-version recipes are refused in
+    both directions.
+    """
+    if prefill_wire == decode_wire:
+        return
+    if prefill_wire is None or decode_wire is None:
+        present = prefill_wire if prefill_wire is not None else decode_wire
+        if canary_label_entries(present):
+            missing_role = "prefill" if prefill_wire is None else "decode"
+            raise PeerIncompatibilityError(
+                f"PD state entry mismatch: the {missing_role} server reported no "
+                f"state wire metadata while its peer requires KV canary protection "
+                f"({present}). Run both servers on matching versions with matching "
+                "--kv-canary settings."
+            )
         return
     from sglang.srt.disaggregation.base.conn import KV_CANARY_STATE_TYPES, StateType
 

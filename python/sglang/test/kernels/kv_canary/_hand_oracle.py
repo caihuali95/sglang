@@ -8,13 +8,18 @@ from sglang.kernels.ops.kv_canary.consts import splitmix64
 
 
 def _fold_words(padded: bytes) -> int:
-    """Pack padded bytes little-endian into 8-byte words, fold each via splitmix64 from acc=0."""
+    """Pack padded bytes little-endian into 8-byte words, fold across 8 independent
+    splitmix64 lanes by word index mod 8, combine lanes, then mix into acc=0."""
     num_words = len(padded) // 8
-    acc = 0
+    lanes = [0] * 8
     for w in range(num_words):
         chunk = padded[w * 8 : (w + 1) * 8]
         word = sum(b << (8 * k) for k, b in enumerate(chunk))
-        acc = splitmix64(acc ^ word)
+        lane = w & 7
+        lanes[lane] = splitmix64(lanes[lane] ^ word)
+    acc = splitmix64(lanes[0])
+    for k in range(1, 8):
+        acc = splitmix64(acc ^ lanes[k])
     return splitmix64(0 ^ acc)
 
 
