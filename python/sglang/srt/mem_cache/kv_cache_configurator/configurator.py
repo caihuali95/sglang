@@ -1360,10 +1360,27 @@ class KVCacheConfigurator:
         ``placement``. A sub-pool whose latent rows are stored in a row format
         (a sparse-attention model's, beside its indexer's keys) is laid out
         layer by layer, the only layout their readers take."""
-        from sglang.srt.mem_cache.kv.decl import MLAGeometry, sub_pool_name
+        from sglang.srt.mem_cache.kv.decl import (
+            FullLifetime,
+            MLAGeometry,
+            WindowLifetime,
+            sub_pool_name,
+        )
         from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 
         decls = self._kv_layer_decls()
+        mode = get_memory().unified_memory_page_layout
+        paged = mode == "layer-major" or (
+            mode == "auto"
+            and any(
+                isinstance(part.geometry, MLAGeometry)
+                and part.geometry.row_format is not None
+                for decl in decls
+                for part in decl.parts
+            )
+        )
+        if paged and get_parallel().attn_dcp_size > 1:
+            raise ValueError("Layer-major pages do not support --dcp-size above 1.")
         return plan_kv_storage(
             decls,
             page_size=self.page_size,
@@ -1373,8 +1390,7 @@ class KVCacheConfigurator:
                 sub_pool_name(part.lifetime)
                 for decl in decls
                 for part in decl.parts
-                if isinstance(part.geometry, MLAGeometry)
-                and part.geometry.row_format is not None
+                if paged and isinstance(part.lifetime, (FullLifetime, WindowLifetime))
             ),
         )
 

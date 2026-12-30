@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, FrozenSet, Iterable, Optional
+from typing import Any, Dict, FrozenSet, Iterable, Optional, Tuple
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
@@ -18,7 +18,11 @@ from sglang.srt.arg_groups.overrides import declare_resolution, resolution_resul
 from sglang.srt.configs.hybrid_arch import mambaish_config, tracks_exact_state_depth
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.kv.layout.unit import LAYER_MAJOR, TOKEN_MAJOR
+from sglang.srt.mem_cache.kv.layout.unit import (
+    LAYER_MAJOR,
+    TOKEN_MAJOR,
+    l3_backend_refusal,
+)
 from sglang.srt.mem_cache.kv_cache_dtype import (
     _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE,
     KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW,
@@ -1158,24 +1162,36 @@ DSA_ROWS = "dsa"  # latent rows in a row format, beside an indexer's keys
 
 _TOKEN_MAJOR_ONLY = frozenset({TOKEN_MAJOR})
 _LAYER_MAJOR_ONLY = frozenset({LAYER_MAJOR})
+_EITHER_LAYOUT = frozenset({TOKEN_MAJOR, LAYER_MAJOR})
 _MHA_READERS = ("triton", "fa3", "fa4", "flashinfer", "trtllm_mha")
 
 # The page layouts (`kv/layout/unit.py`) whose rows of each kind an attention
 # backend reads, by resolved backend id. A layout is admitted for a backend only
-# once every reader and writer it runs on such pages passes.
+# once every reader and writer it runs on such pages passes. Triton's decode,
+# extend and extend-unified readers and its stores take a page stride and a row
+# stride from the views (`KVLayer.kv_rows`).
 PAGE_LAYOUT_READERS: Dict[str, Dict[str, FrozenSet[str]]] = {
-    MHA_ROWS: dict.fromkeys(_MHA_READERS, _TOKEN_MAJOR_ONLY),
+    MHA_ROWS: {
+        **dict.fromkeys(_MHA_READERS, _TOKEN_MAJOR_ONLY),
+        "triton": _EITHER_LAYOUT,
+    },
     # Every sliding-window model holds MHA rows too, so this entry only narrows
     # them: it refuses a backend whose sliding-window readers do not take a
     # layout its full-attention readers do.
-    WINDOW_ROWS: dict.fromkeys(_MHA_READERS, _TOKEN_MAJOR_ONLY),
+    WINDOW_ROWS: {
+        **dict.fromkeys(_MHA_READERS, _TOKEN_MAJOR_ONLY),
+        "triton": _EITHER_LAYOUT,
+    },
     # Only these carry v_head_dim through to the kernel: FlashInfer's paged_kv_t
     # compiles one head_dim for K and V, and trtllm_mha refuses unequal dims.
     ASYMMETRIC_ROWS: dict.fromkeys(("triton", "fa3", "fa4"), _TOKEN_MAJOR_ONLY),
-    MLA_ROWS: dict.fromkeys(
-        ("triton", "fa3", "trtllm_mla", "flashinfer", "cutedsl_mla", "flashmla"),
-        _TOKEN_MAJOR_ONLY,
-    ),
+    MLA_ROWS: {
+        **dict.fromkeys(
+            ("triton", "fa3", "trtllm_mla", "flashinfer", "cutedsl_mla", "flashmla"),
+            _TOKEN_MAJOR_ONLY,
+        ),
+        "triton": _EITHER_LAYOUT,
+    },
     # Only dsa's flashmla_kv kernels read the row format; the dense MLA backends
     # a DSA model may select are admitted as the MLA ones are.
     DSA_ROWS: dict.fromkeys(
@@ -1183,6 +1199,34 @@ PAGE_LAYOUT_READERS: Dict[str, Dict[str, FrozenSet[str]]] = {
         _LAYER_MAJOR_ONLY,
     ),
 }
+
+# --unified-memory-page-layout's choices that name one layout.
+_PAGE_LAYOUT_CHOICES = {"token-major": TOKEN_MAJOR, "layer-major": LAYER_MAJOR}
+
+
+def unified_kv_kinds(model_config, *, uses_mla: bool) -> Tuple[str, ...]:
+    """The kinds of rows a model's unified token sub-pools hold: its full
+    attention layers', then its sliding-window layers'. They are the model's,
+    whichever layers a pipeline stage holds."""
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    if uses_mla:
+        return (DSA_ROWS if is_deepseek_dsa(model_config.hf_config) else MLA_ROWS,)
+    if model_config.has_asymmetric_kv:
+        return (ASYMMETRIC_ROWS,)
+    return (MHA_ROWS, WINDOW_ROWS) if model_config.is_hybrid_swa else (MHA_ROWS,)
+
+
+def unified_page_layout(mode: str, kinds: Iterable[str]) -> str:
+    """The page layout of every token sub-pool of a model whose rows are of
+    ``kinds``, under --unified-memory-page-layout ``mode``: the one it names,
+    or for ``auto`` token-major unless no backend reads some kind's rows from
+    it."""
+    if mode in _PAGE_LAYOUT_CHOICES:
+        return _PAGE_LAYOUT_CHOICES[mode]
+    if all(_readers(kind, TOKEN_MAJOR) for kind in kinds):
+        return TOKEN_MAJOR
+    return LAYER_MAJOR
 
 
 def _readers(kind: str, layout: str) -> list:
@@ -1254,11 +1298,78 @@ def _validate_unified_sparse_attention(cfg, model_config) -> bool:
     return True
 
 
+def _validate_layer_major_pages(
+    cfg, kinds: Iterable[str], *, recurrent_state: bool
+) -> None:
+    """Refuses what no reader or writer of ``kinds`` rows on layer-major pages
+    serves yet; ``recurrent_state`` says the model keeps Mamba-style state
+    beside them."""
+    storage = cfg.hicache_storage_backend if cfg.enable_hierarchical_cache else None
+    # The attach boundary refuses it again, from the plan's pages.
+    storage_refusal = (
+        None if storage is None else l3_backend_refusal(storage, layer_major=True)
+    )
+    refused = [
+        reason
+        for reason, on in (
+            ("pages of one token (pass --page-size above 1)", cfg.page_size == 1),
+            (
+                "--kv-cache-dtype mxfp8, whose scale rows are not placed by layer",
+                cfg.kv_cache_dtype == "mxfp8",
+            ),
+            (
+                "speculative decoding, whose draft rows sit in token entries",
+                cfg.speculative_algorithm is not None,
+            ),
+            ("--dcp-size above 1", cfg.dcp_size > 1),
+            # No layout parity run has passed with either yet.
+            ("--pp-size above 1", cfg.pp_size > 1),
+            ("DP attention", attn_dp_enabled_of(cfg)),
+            # A decode checks the layout its prefill states, but a prefill
+            # cannot check its decode's until transport version 2, so neither
+            # role takes these pages.
+            (
+                "PD disaggregation, on the prefill or the decode",
+                cfg.disaggregation_mode != "null",
+            ),
+            # Both refused with host memory alone too: such a server could
+            # attach L3 storage at runtime, and the attach boundary qualifies a
+            # backend by name only.
+            (
+                "--enable-hierarchical-cache with latent rows",
+                cfg.enable_hierarchical_cache and MLA_ROWS in kinds,
+            ),
+            # A prefetch from L3 storage allocates every host pool's pages as
+            # one allocation from the page envelopes' domain, which the state's
+            # host pool is not part of.
+            (
+                "--enable-hierarchical-cache with recurrent state",
+                cfg.enable_hierarchical_cache and recurrent_state,
+            ),
+            (
+                f"--hicache-storage-backend {storage} ({storage_refusal})",
+                storage_refusal is not None,
+            ),
+        )
+        if on
+    ]
+    if refused:
+        raise ValueError(
+            "--unified-memory-page-layout layer-major does not support "
+            f"{'; '.join(refused)} yet."
+        )
+
+
 def handle_page_major_kv_layout(server_args: Any):
     # --enable-unified-memory implies --enable-page-major-kv-layout, so the
     # unified pool goes through this one gate (declared before the guard).
 
     cfg = resolving_view(server_args)
+    if cfg.unified_memory_page_layout != "auto" and not cfg.enable_unified_memory:
+        raise ValueError(
+            "--unified-memory-page-layout lays out the pages of the unified "
+            "memory pool; pass --enable-unified-memory with it."
+        )
     if cfg.enable_unified_memory:
         # Unified memory relies on the scheduler's write-after-read barrier, a device
         # stream wait; on MPS (MLX included) the scheduler has no device streams.
@@ -1284,22 +1395,25 @@ def handle_page_major_kv_layout(server_args: Any):
         "--enable-page-major-kv-layout."
     )
     model_config = model_config_of(server_args)
-    if use_mla_backend(server_args):
-        sparse = _validate_unified_sparse_attention(cfg, model_config)
-        kinds = (DSA_ROWS,) if sparse else (MLA_ROWS,)
-        layout = LAYER_MAJOR if sparse else TOKEN_MAJOR
-    else:
-        kinds = (ASYMMETRIC_ROWS,) if model_config.has_asymmetric_kv else (MHA_ROWS,)
-        if model_config.is_hybrid_swa:
-            kinds += (WINDOW_ROWS,)
-        layout = TOKEN_MAJOR
+    kinds = unified_kv_kinds(model_config, uses_mla=use_mla_backend(server_args))
+    if DSA_ROWS in kinds:
+        _validate_unified_sparse_attention(cfg, model_config)
+    layout = unified_page_layout(cfg.unified_memory_page_layout, kinds)
+    # DSA's pages are checked with its sparse attention.
+    if layout == LAYER_MAJOR and DSA_ROWS not in kinds:
+        _validate_layer_major_pages(
+            cfg, kinds, recurrent_state=mambaish_config(model_config) is not None
+        )
+    # Every resolved backend reads through the `RunnerIds`, so what admits one
+    # is whether its kernels address each sub-pool's rows by their strides.
     allowed_full = set.intersection(*(set(_readers(k, layout)) for k in kinds))
     from sglang.srt.layers.attention.attention_registry import (
         PAGE_MAJOR_KV_LAYOUT_BACKENDS,
     )
 
     # Backends registered outside SGLang that declare they read these views.
-    allowed_full |= PAGE_MAJOR_KV_LAYOUT_BACKENDS
+    if layout == TOKEN_MAJOR:
+        allowed_full |= PAGE_MAJOR_KV_LAYOUT_BACKENDS
     backends = set(attention_backends_of(resolved_view(server_args)))
     backends.discard(None)
     assert backends <= allowed_full, (
