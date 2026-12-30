@@ -2231,15 +2231,25 @@ class CommonKVManager(BaseKVManager):
         Each stage labels its own layers. Across attention TP sizes a decode
         rank can receive labels from a different rank than the KV writer.
         """
+        from sglang.srt.disaggregation.utils import state_canary_entries
         from sglang.srt.kv_canary.pd_labels import labels_alike_on_every_rank
 
-        decode_labels = canary_label_entries(state_wire(self.kv_args))
-        if not decode_labels:
+        decode_wire = state_wire(self.kv_args)
+        decode_labels = canary_label_entries(decode_wire)
+        decode_state_canary = state_canary_entries(decode_wire)
+        if not decode_labels and not decode_state_canary:
             return
         if info.pp_size != self.pp_size:
             raise PeerIncompatibilityError(
                 "PD with --kv-canary needs the same PP size on both servers: "
                 f"prefill pp_size={info.pp_size}, decode pp_size={self.pp_size}."
+            )
+        if decode_state_canary and info.attn_tp_size != self.attn_tp_size:
+            raise PeerIncompatibilityError(
+                "PD with --kv-canary recurrent-state protection requires matching "
+                f"attention TP sizes (prefill attn_tp_size={info.attn_tp_size}, "
+                f"decode attn_tp_size={self.attn_tp_size}): hybrid cross-TP state "
+                "re-sharding changes per-rank state slices and digests."
             )
         # Rank groups and the elected label writer require an integral ratio.
         small, large = sorted((info.attn_tp_size, self.attn_tp_size))
@@ -2261,13 +2271,18 @@ class CommonKVManager(BaseKVManager):
                 "an MHA rank fingerprints only its own heads: run both servers "
                 "with --kv-canary-real-data none."
             )
-        # check_state_wire compares advertised entries but accepts a missing
-        # wire from older peers. A decode expecting labels needs that wire.
-        if _paired_stage_wire(info, pp_rank=self.pp_rank) is None:
+        paired_wire = _paired_stage_wire(info, pp_rank=self.pp_rank)
+        if decode_labels and not canary_label_entries(paired_wire):
             raise PeerIncompatibilityError(
                 "PD with --kv-canary: the prefill server registers no canary "
                 f"labels for pipeline stage {self.pp_rank}; run both servers with "
                 "--kv-canary and the same --kv-canary-real-data."
+            )
+        if decode_state_canary and not state_canary_entries(paired_wire):
+            raise PeerIncompatibilityError(
+                "PD with --kv-canary: the prefill server registers no recurrent-state "
+                f"canary recipe for pipeline stage {self.pp_rank}; run both servers "
+                "on matching versions with --kv-canary."
             )
 
     def try_ensure_parallel_info(self, bootstrap_addr: str) -> bool:

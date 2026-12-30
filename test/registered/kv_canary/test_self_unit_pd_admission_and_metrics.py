@@ -16,12 +16,17 @@ from sglang.kernels.ops.kv_canary.consts import (
     CANARY_FIELD_PREV_HASH,
     CANARY_FIELD_REAL_KV_HASH,
     CANARY_FIELD_TOKEN,
+    STATE_TAG_MISSING_EVIDENCE,
     RealKvHashMode,
     canary_chain_extend_hash,
     canary_chain_initial_hash,
     to_signed_int64,
 )
 from sglang.kernels.ops.kv_canary.label_rows import LABEL_BYTES
+from sglang.kernels.ops.kv_canary.state import (
+    StateEntryDescriptor,
+    compute_state_entry_meta_hash,
+)
 from sglang.kernels.ops.kv_canary.verify import RealKvSource
 from sglang.kernels.ops.kv_canary.verify_ref import (
     _compute_real_kv_hash_scalar,
@@ -41,6 +46,11 @@ from sglang.srt.kv_canary.pd_admission import (
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.prefix import ExpectedPrefix, PrefixChecker
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.kv_canary.state_canary import (
+    STATE_ROLE_MAMBA_SLOT,
+    StateCanaryManager,
+    build_state_shard_layout,
+)
 from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.mock_model.utils import assert_cached_reads_verified_in_log
@@ -167,6 +177,50 @@ def _make_band(
         sub_pool=sub_pool,
     )
     return band, k_cache
+
+
+def _make_state_mgr(
+    device: torch.device,
+    *,
+    mode: CanaryMode = CanaryMode.ABORT,
+    violation_log=None,
+    verified_counter=None,
+):
+    conv = torch.ones((8, 4, 8), dtype=torch.bfloat16, device=device)
+    entry = StateEntryDescriptor(
+        role="conv",
+        stream_idx=0,
+        layer_id=0,
+        tensor=conv,
+        slice_axis=0,
+        conv_shard_groups=None,
+        meta_hash=compute_state_entry_meta_hash(
+            role="conv",
+            stream_idx=0,
+            layer_id=0,
+            shape_per_slot=(4, 8),
+            dtype_str=str(conv.dtype),
+            slice_axis=0,
+            conv_shard_groups=None,
+        ),
+    )
+    layout = build_state_shard_layout(
+        (entry,),
+        role=STATE_ROLE_MAMBA_SLOT,
+        attn_tp_size=1,
+        attn_tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+    )
+    records = torch.zeros((8, 2), dtype=torch.int64, device=device)
+    return StateCanaryManager(
+        records=records,
+        entries=(entry,),
+        shard_layout=layout,
+        mode=mode,
+        violation_log=violation_log,
+        verified_counter=verified_counter,
+    ), conv
 
 
 class TestPDAdmissionSpanAndVerification(CustomTestCase):
@@ -799,6 +853,64 @@ class TestPDAdmissionSpanAndVerification(CustomTestCase):
         self.assertEqual(snap["pd_admission"][("canary", "pass")], 1)
         self.assertEqual(snap["pd_admission"][("canary", "unavail")], 1)
 
+    def test_evaluate_pd_admission_marks_input_embeds_unavail_and_catches_state_flip(
+        self,
+    ):
+        device = _device()
+        full_band, _ = _make_band(device=device, kind=PoolKind.FULL, sub_pool="full")
+        req_pool = NS(
+            size=8,
+            row_width=16,
+            req_to_token=torch.zeros((8, 16), dtype=torch.int32, device=device),
+        )
+        req_pool.req_to_token[1, :4] = torch.tensor(
+            [1, 2, 3, 4], dtype=torch.int32, device=device
+        )
+        req_pool.req_to_token[2, :4] = torch.tensor(
+            [1, 2, 3, 4], dtype=torch.int32, device=device
+        )
+        _stamp_chain(
+            labels=full_band.labels,
+            slots=[1, 2, 3, 4],
+            tokens=[1, 2, 3, 4],
+            sources=full_band.real_kv_sources,
+            hash_mode=RealKvHashMode.PARTIAL,
+        )
+
+        # Attach real StateCanaryManager and flip 1 state byte post-seal.
+        state_mgr, conv = _make_state_mgr(
+            device,
+            mode=CanaryMode.ABORT,
+        )
+        req_state = _make_req(
+            "hybrid-1", [1, 2, 3, 4], req_pool_idx=1, holds_mamba=True, mamba_pool_idx=2
+        )
+        req_embeds = _make_req(
+            "embeds-2", [1, 2, 3, 4], req_pool_idx=2, input_embeds=torch.zeros((4, 8))
+        )
+        state_mgr.seal_req_at_boundary(req_state, slot=2, boundary_len=4)
+        conv[2].view(torch.uint8)[0] ^= 0x01
+
+        fake_canary = NS(
+            config=NS(mode=CanaryMode.ABORT, real_kv_hash_mode=RealKvHashMode.PARTIAL),
+            _bands=(full_band,),
+            _swa_window_size=0,
+            state_canary=state_mgr,
+        )
+        sink = CanaryMetricsSink()
+        ev = evaluate_pd_canary_admission(
+            reqs=[req_state, req_embeds],
+            canary_manager=fake_canary,
+            req_to_token_pool=req_pool,
+            metrics_sink=sink,
+        )
+        self.assertEqual(ev.fail, [1, 0])
+        self.assertEqual(ev.unavail, [0, 1])
+        self.assertIn("state_digest_mismatch", ev.messages[0])
+        snap = sink.snapshot()
+        self.assertEqual(snap["pd_admission"][("canary", "fail")], 1)
+        self.assertEqual(snap["pd_admission"][("canary", "unavail")], 1)
+
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA stream")
     def test_abort_mode_logs_late_post_admission_gpu_and_prefix_violations(self):
         device = _device()
@@ -858,6 +970,237 @@ class TestPDAdmissionSpanAndVerification(CustomTestCase):
 
 
 class TestStateTelemetryAndOverlappingPrefixLifecycle(CustomTestCase):
+    def test_mixed_active_inactive_missing_state_batch_separates_submitted_vs_device_verified(
+        self,
+    ):
+        """Mixed batch [active slot 1, inactive tag 0 slot 2, missing tag -1 slot 3, OOB slot 99]:
+        submitted attempts == 4, while device-verified/sealed counts strictly == 1."""
+        device = _device()
+        verified_counter = torch.zeros(1, dtype=torch.int64, device=device)
+        sink = CanaryMetricsSink()
+        mgr, conv = _make_state_mgr(
+            device,
+            mode=CanaryMode.LOG,
+            verified_counter=verified_counter,
+        )
+        mgr.attach_metrics_sink(sink)
+
+        slots = torch.tensor([1, 2, 3, 4, 99], dtype=torch.int64, device=device)
+        tags = torch.tensor(
+            [123456, 654321, 0, STATE_TAG_MISSING_EVIDENCE, 777777],
+            dtype=torch.int64,
+            device=device,
+        )
+        mgr.seal_slots(slots, tags, source="post_forward")
+        # Only active valid slots 1 and 2 are sealed on device.
+        self.assertEqual(mgr.device_sealed_count, 2)
+
+        # Corrupt slot 2 post-seal so mixed verify has:
+        # slot 1 active pass, slot 2 active corrupt, slot 3 inactive (0),
+        # slot 4 missing (-1), slot 99 OOB.
+        conv[2].view(torch.uint8)[0] ^= 0x01
+        failures = mgr.verify_slots(slots, tags, source="pd_decode_arrival", sync=True)
+        # Device completed active slots 1 & 2 -> device_verified_count == 2,
+        # while exact source/outcome conservation gives:
+        # submitted=5 == verified(1) + failed(3) + skipped(1).
+        self.assertEqual(mgr.device_verified_count, 2)
+        self.assertEqual(mgr.submitted_verifies_by_source["pd_decode_arrival"], 5)
+        self.assertEqual(len(failures), 3)
+        snap = sink.snapshot()
+        self.assertEqual(snap["state_checks"][("pd_decode_arrival", "submitted")], 5)
+        self.assertEqual(snap["state_checks"][("pd_decode_arrival", "verified")], 1)
+        self.assertEqual(snap["state_checks"][("pd_decode_arrival", "failed")], 3)
+        self.assertEqual(snap["state_checks"][("pd_decode_arrival", "skipped")], 1)
+
+        # Now run one asynchronous pre_forward verify on clean slot 1 and flush via
+        # PeriodicCanaryStatsLogger with stats_print_every_n_steps=0:
+        # pd_decode_arrival MUST NOT be double-counted into pre_forward!
+        from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
+        from sglang.srt.kv_canary.runner.stats_logger import PeriodicCanaryStatsLogger
+        from sglang.srt.kv_canary.state import CanaryDeviceState
+
+        dev_state = CanaryDeviceState.allocate(
+            config=CanaryConfig(
+                mode=CanaryMode.LOG,
+                ring_capacity=8,
+                sweep_interval=0,
+                real_kv_hash_mode=RealKvHashMode.NONE,
+                enable_write_input_assert=False,
+                enable_verify_token_assert=False,
+                stats_print_every_n_steps=0,
+            ),
+            device=device,
+            num_tags=len(CanaryLaunchTag),
+            violation_write_index=torch.zeros(1, dtype=torch.int32, device=device),
+        )
+        # Wire shared device counter slot to mgr._verified_counter for exact accounting.
+        state_idx = CanaryLaunchTag.STATE_VERIFY.value
+        dev_state.verify_slot_counters[state_idx] = verified_counter[0]
+        dev_state.verify_slot_counters[CanaryLaunchTag.HEAD_FULL.value] = 17
+        dev_state.write_slot_counters[CanaryLaunchTag.HEAD_FULL.value] = 9
+        mgr._verified_counter = dev_state.verify_slot_counters[
+            state_idx : state_idx + 1
+        ]
+        mgr.verify_slots(
+            torch.tensor([1], dtype=torch.int64, device=device),
+            torch.tensor([123456], dtype=torch.int64, device=device),
+            source="pre_forward",
+            sync=False,
+        )
+        stats_logger = PeriodicCanaryStatsLogger(
+            config=CanaryConfig(
+                mode=CanaryMode.LOG,
+                ring_capacity=8,
+                sweep_interval=0,
+                real_kv_hash_mode=RealKvHashMode.NONE,
+                enable_write_input_assert=False,
+                enable_verify_token_assert=False,
+                stats_print_every_n_steps=0,
+            ),
+            runner_label="target",
+            device_state=dev_state,
+            active_tags=(CanaryLaunchTag.HEAD_FULL,),
+            outer_step_counter_getter=lambda: 1,
+            sweep_orchestrator=NS(sweep_passes=0),
+            d2h_stream=None,
+            state_canary_getter=lambda: mgr,
+            metrics_sink=sink,
+        )
+        with mock.patch.object(
+            stats_logger,
+            "_snapshot_device_payload",
+            wraps=stats_logger._snapshot_device_payload,
+        ) as snapshot:
+            stats_logger.flush_metrics()
+            stats_logger.flush_metrics()
+            self.assertEqual(snapshot.call_count, 1)
+
+            # A restore may seal state without advancing the forward counter.
+            mgr.seal_slots(slots[:1], tags[:1], source="restore")
+            stats_logger.flush_metrics()
+            self.assertEqual(snapshot.call_count, 2)
+            mgr.verify_slots(slots[:1], tags[:1], source="restore", sync=False)
+            stats_logger.flush_metrics()
+            stats_logger.flush_metrics()
+            self.assertEqual(snapshot.call_count, 3)
+        snap2 = sink.snapshot()
+        self.assertEqual(snap2["state_checks"][("pd_decode_arrival", "verified")], 1)
+        self.assertEqual(snap2["state_checks"][("pre_forward", "verified")], 1)
+        self.assertEqual(snap2["state_checks"][("post_forward", "sealed")], 3)
+        self.assertEqual(snap2["state_checks"][("retraction_restore", "verified")], 1)
+        self.assertEqual(snap2["tokens"][("target", "verify")], 17)
+        self.assertEqual(snap2["tokens"][("target", "write")], 9)
+
+    def test_async_state_metrics_classify_corrupt_missing_invalid_and_skip_across_both_forward_sources(
+        self,
+    ):
+        """Mixed 5-lane async verify (sync=False) through BOTH decode_pre_forward
+        and cow_or_extend_pre_forward across two export periods and two idle
+        flushes with stats_print_every_n_steps=0 must report exact conservation:
+        1 verified, 3 failed (corrupt + missing + OOB), 1 skipped per 5 lanes,
+        all normalized under pre_forward (zero mislabeled under cow)."""
+        from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
+        from sglang.srt.kv_canary.runner.stats_logger import (
+            _METRICS_ONLY_EXPORT_PERIOD,
+            PeriodicCanaryStatsLogger,
+        )
+        from sglang.srt.kv_canary.state import CanaryDeviceState
+
+        device = _device()
+        dev_state = CanaryDeviceState.allocate(
+            config=CanaryConfig(
+                mode=CanaryMode.LOG,
+                ring_capacity=8,
+                sweep_interval=0,
+                real_kv_hash_mode=RealKvHashMode.NONE,
+                enable_write_input_assert=False,
+                enable_verify_token_assert=False,
+                stats_print_every_n_steps=0,
+            ),
+            device=device,
+            num_tags=len(CanaryLaunchTag),
+            violation_write_index=torch.zeros(1, dtype=torch.int32, device=device),
+        )
+        state_idx = CanaryLaunchTag.STATE_VERIFY.value
+        sink = CanaryMetricsSink()
+        mgr, conv = _make_state_mgr(
+            device,
+            mode=CanaryMode.LOG,
+            violation_log=dev_state.violation_log,
+            verified_counter=dev_state.verify_slot_counters[state_idx : state_idx + 1],
+        )
+        mgr.attach_metrics_sink(sink)
+
+        slots = torch.tensor([1, 2, 3, 4, 99], dtype=torch.int64, device=device)
+        tags = torch.tensor(
+            [123456, 654321, 0, STATE_TAG_MISSING_EVIDENCE, 777777],
+            dtype=torch.int64,
+            device=device,
+        )
+        mgr.seal_slots(slots, tags, source="post_forward")
+        conv[2].view(torch.uint8)[0] ^= 0x01
+
+        step_box = [0]
+        stats_logger = PeriodicCanaryStatsLogger(
+            config=CanaryConfig(
+                mode=CanaryMode.LOG,
+                ring_capacity=8,
+                sweep_interval=0,
+                real_kv_hash_mode=RealKvHashMode.NONE,
+                enable_write_input_assert=False,
+                enable_verify_token_assert=False,
+                stats_print_every_n_steps=0,
+            ),
+            runner_label="target",
+            device_state=dev_state,
+            active_tags=(CanaryLaunchTag.HEAD_FULL,),
+            outer_step_counter_getter=lambda: step_box[0],
+            sweep_orchestrator=NS(sweep_passes=0),
+            d2h_stream=None,
+            state_canary_getter=lambda: mgr,
+            metrics_sink=sink,
+        )
+
+        # Period 1: decode_pre_forward (sync=False).
+        mgr.verify_slots(slots, tags, source="decode_pre_forward", sync=False)
+        step_box[0] = _METRICS_ONLY_EXPORT_PERIOD
+        payload1 = stats_logger._compute_on_device()
+        self.assertIsNotNone(payload1)
+        stats_logger._postprocess_on_host(
+            {
+                k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v)
+                for k, v in payload1.items()
+            }
+        )
+        s1 = sink.snapshot()["state_checks"]
+        self.assertEqual(s1.get(("pre_forward", "submitted"), 0), 5)
+        self.assertEqual(s1.get(("pre_forward", "verified"), 0), 1)
+        self.assertEqual(s1.get(("pre_forward", "failed"), 0), 3)
+        self.assertEqual(s1.get(("pre_forward", "skipped"), 0), 1)
+        self.assertEqual(s1.get(("cow", "submitted"), 0), 0)
+        self.assertEqual(s1.get(("cow", "verified"), 0), 0)
+
+        # Period 2: cow_or_extend_pre_forward (sync=False) + two idempotent idle flushes.
+        mgr.verify_slots(slots, tags, source="cow_or_extend_pre_forward", sync=False)
+        step_box[0] = _METRICS_ONLY_EXPORT_PERIOD * 2
+        payload2 = stats_logger._compute_on_device()
+        self.assertIsNotNone(payload2)
+        stats_logger._postprocess_on_host(
+            {
+                k: (v.detach().cpu() if isinstance(v, torch.Tensor) else v)
+                for k, v in payload2.items()
+            }
+        )
+        stats_logger.flush_metrics()
+        stats_logger.flush_metrics()
+        s2 = sink.snapshot()["state_checks"]
+        self.assertEqual(s2.get(("pre_forward", "submitted"), 0), 10)
+        self.assertEqual(s2.get(("pre_forward", "verified"), 0), 2)
+        self.assertEqual(s2.get(("pre_forward", "failed"), 0), 6)
+        self.assertEqual(s2.get(("pre_forward", "skipped"), 0), 2)
+        self.assertEqual(s2.get(("cow", "submitted"), 0), 0)
+        self.assertEqual(s2.get(("cow", "verified"), 0), 0)
+
     def test_health_checks_excluded_from_dual_run_agreement_and_exact_counter_values(
         self,
     ):
@@ -906,6 +1249,133 @@ class TestStateTelemetryAndOverlappingPrefixLifecycle(CustomTestCase):
         self.assertEqual(adm.get(("dual_run", "agree_pass"), 0), 1)
         self.assertEqual(adm.get(("dual_run", "disagree"), 0), 1)
         self.assertEqual(adm.get(("dual_run", "agree_fail"), 0), 1)
+
+    def test_sync_and_async_state_failures_report_exactly_one_violation_each_across_polls_and_overflow(
+        self,
+    ):
+        """A synchronous state failure must report once under kind='state' without
+        being re-counted under kind='gpu_slot' when the shared violation ring is
+        subsequently polled; asynchronous failures report strictly via the ring
+        (including ring overflow drop accounting)."""
+        from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
+        from sglang.srt.kv_canary.runner.stats_logger import (
+            _METRICS_ONLY_EXPORT_PERIOD,
+            PeriodicCanaryStatsLogger,
+        )
+        from sglang.srt.kv_canary.runner.violation_reporter import ViolationReporter
+        from sglang.srt.kv_canary.state import CanaryDeviceState
+
+        device = _device()
+        cfg = CanaryConfig(
+            mode=CanaryMode.ABORT,
+            ring_capacity=1,
+            sweep_interval=0,
+            real_kv_hash_mode=RealKvHashMode.NONE,
+            enable_write_input_assert=False,
+            enable_verify_token_assert=False,
+            stats_print_every_n_steps=0,
+        )
+        dev_state = CanaryDeviceState.allocate(
+            config=cfg,
+            device=device,
+            num_tags=len(CanaryLaunchTag),
+            violation_write_index=torch.zeros(1, dtype=torch.int32, device=device),
+        )
+        sink = CanaryMetricsSink()
+        step_box = [1]
+        reporter = ViolationReporter(
+            config=cfg,
+            device_state=dev_state,
+            runner_label="target",
+            metrics_sink=sink,
+        )
+        state_idx = CanaryLaunchTag.STATE_VERIFY.value
+        mgr, conv = _make_state_mgr(
+            device,
+            mode=CanaryMode.ABORT,
+            violation_log=dev_state.violation_log,
+            verified_counter=dev_state.verify_slot_counters[state_idx : state_idx + 1],
+        )
+        mgr.attach_metrics_sink(sink)
+        stats_logger = PeriodicCanaryStatsLogger(
+            config=cfg,
+            runner_label="target",
+            device_state=dev_state,
+            active_tags=(CanaryLaunchTag.HEAD_FULL,),
+            outer_step_counter_getter=lambda: step_box[0],
+            sweep_orchestrator=NS(sweep_passes=0),
+            d2h_stream=None,
+            state_canary_getter=lambda: mgr,
+            metrics_sink=sink,
+        )
+
+        # Seal slots 1 & 2 cleanly, then corrupt slot 2.
+        mgr.seal_slots(
+            torch.tensor([1, 2], dtype=torch.int64, device=device),
+            torch.tensor([111, 222], dtype=torch.int64, device=device),
+            source="post_forward",
+        )
+        conv[2].view(torch.uint8)[0] ^= 0x01
+
+        # 1. Synchronous PD arrival check on corrupt slot 2 -> MUST report 1 state violation,
+        # 0 gpu_slot violations even across a clean following forward, repeated polls, and idle flush.
+        failures = mgr.verify_slots(
+            torch.tensor([2], dtype=torch.int64, device=device),
+            torch.tensor([222], dtype=torch.int64, device=device),
+            source="pd_decode_arrival",
+            sync=True,
+            raise_on_failure=False,
+        )
+        self.assertEqual(len(failures), 1)
+        mgr.verify_slots(
+            torch.tensor([1], dtype=torch.int64, device=device),
+            torch.tensor([111], dtype=torch.int64, device=device),
+            source="decode_pre_forward",
+            sync=False,
+        )
+        ring_idx_after_sync = int(dev_state.violation_log.violation_write_index.item())
+        self.assertEqual(ring_idx_after_sync, 0)
+        reporter.log_or_raise_violation(
+            write_index=ring_idx_after_sync, outer_step_counter=step_box[0]
+        )
+        reporter.log_or_raise_violation(
+            write_index=ring_idx_after_sync, outer_step_counter=step_box[0]
+        )
+        stats_logger.flush_metrics()
+        stats_logger.flush_metrics()
+        snap1 = sink.snapshot()
+        self.assertEqual(snap1["violations"].get(("target", "state"), 0), 1)
+        self.assertEqual(snap1["violations"].get(("target", "gpu_slot"), 0), 0)
+        self.assertEqual(sum(snap1["violations"].values()), 1)
+        self.assertEqual(
+            snap1["state_checks"].get(("pd_decode_arrival", "failed"), 0), 1
+        )
+        self.assertEqual(snap1["state_checks"].get(("pre_forward", "verified"), 0), 1)
+
+        # 2. Asynchronous pre_forward check with 2 failing lanes (overflowing ring_capacity=1)
+        # -> MUST report strictly via gpu_slot (+2) + ring_dropped (+1), leaving state at 1.
+        step_box[0] = _METRICS_ONLY_EXPORT_PERIOD
+        mgr.verify_slots(
+            torch.tensor([2, 99], dtype=torch.int64, device=device),
+            torch.tensor([222, 333], dtype=torch.int64, device=device),
+            source="decode_pre_forward",
+            sync=False,
+        )
+        ring_idx_after_async = int(dev_state.violation_log.violation_write_index.item())
+        self.assertEqual(ring_idx_after_async, 2)
+        reporter.log_or_raise_violation(
+            write_index=ring_idx_after_async, outer_step_counter=step_box[0]
+        )
+        reporter.log_or_raise_violation(
+            write_index=ring_idx_after_async, outer_step_counter=step_box[0]
+        )
+        stats_logger.flush_metrics()
+        snap2 = sink.snapshot()
+        self.assertEqual(snap2["violations"].get(("target", "state"), 0), 1)
+        self.assertEqual(snap2["violations"].get(("target", "gpu_slot"), 0), 2)
+        self.assertEqual(snap2["skipped"].get(("target", "ring_dropped"), 0), 1)
+        self.assertEqual(sum(snap2["violations"].values()), 3)
+        self.assertEqual(snap2["state_checks"].get(("pre_forward", "failed"), 0), 2)
 
     def test_batched_pd_admission_uses_single_launch_on_clean_batch_and_attributes_mixed_failures(
         self,
@@ -1359,6 +1829,299 @@ class TestDraftAdmissionAllocatorAuditAndIsolation(CustomTestCase):
         self.assertEqual(kept, [1])
         self.assertEqual([rid for rid, _ in aborted], [reqs[0].rid])
         self.assertTrue(aborted[0][1].startswith("draft "))
+
+
+class TestHybridStateAdmissionFailClosed(CustomTestCase):
+    """Fail-closed admission checks for hybrid recurrent-state targets."""
+
+    def _setup_kv_rows(
+        self, device: torch.device, prompts: list[list[int]], *, holds_state_slots: bool
+    ):
+        band, k_cache = _make_band(device=device, kind=PoolKind.FULL, sub_pool="full")
+        req_pool = NS(
+            size=8,
+            row_width=16,
+            holds_state_slots=holds_state_slots,
+            req_to_token=torch.zeros((8, 16), dtype=torch.int32, device=device),
+        )
+        for idx, prompt in enumerate(prompts):
+            if not prompt:
+                continue
+            row_id = idx + 1
+            slots = [1 + idx * 4 + j for j in range(len(prompt))]
+            req_pool.req_to_token[row_id, : len(prompt)] = torch.tensor(
+                slots, dtype=torch.int32, device=device
+            )
+            _stamp_chain(
+                labels=band.labels,
+                slots=slots,
+                tokens=prompt,
+                sources=band.real_kv_sources,
+                hash_mode=RealKvHashMode.PARTIAL,
+            )
+        return band, k_cache, req_pool
+
+    def test_state_mgr_none_fails_closed_for_hybrid_pool_and_passes_conventional_pool(
+        self,
+    ):
+        device = _device()
+        prompt = [11, 12, 13, 14]
+        # 1. Hybrid pool (holds_state_slots=True) with state_mgr=None -> unavail=1 -> mandatory abort.
+        band_h, _, pool_h = self._setup_kv_rows(
+            device, [prompt], holds_state_slots=True
+        )
+        req_h = _make_req(
+            "hyb-no-mgr", prompt, req_pool_idx=1, holds_mamba=True, mamba_pool_idx=1
+        )
+        cm_h = NS(
+            config=NS(mode=CanaryMode.ABORT, real_kv_hash_mode=RealKvHashMode.PARTIAL),
+            _bands=(band_h,),
+            _swa_window_size=0,
+            state_canary=None,
+        )
+        sink_h = CanaryMetricsSink()
+        ev_h = evaluate_pd_canary_admission(
+            reqs=[req_h],
+            canary_manager=cm_h,
+            req_to_token_pool=pool_h,
+            metrics_sink=sink_h,
+        )
+        self.assertEqual(ev_h.fail, [0])
+        self.assertEqual(ev_h.unavail, [1])
+        self.assertIn("without an attached state canary manager", ev_h.messages[0])
+        self.assertEqual(
+            sink_h.snapshot()["pd_admission"].get(("canary", "unavail"), 0), 1
+        )
+        dec_h = reduce_and_decide_dual_run(
+            num_reqs=1,
+            checksum_active=False,
+            checksum_eval=AdmissionEvalResult(fail=[0], unavail=[0]),
+            canary_mode=CanaryMode.ABORT,
+            canary_eval=ev_h,
+            tp_cpu_group=None,
+            mandatory_canary_expectation=True,
+            all_reduce_fn=lambda vals, _g, _op: vals,
+        )
+        self.assertEqual(dec_h.abort_indices, [0])
+
+        # 2. Conventional KV-only pool (holds_state_slots=False) with state_mgr=None -> clean pass.
+        band_c, _, pool_c = self._setup_kv_rows(
+            device, [prompt], holds_state_slots=False
+        )
+        req_c = _make_req("conv-ok", prompt, req_pool_idx=1, holds_mamba=False)
+        cm_c = NS(
+            config=NS(mode=CanaryMode.ABORT, real_kv_hash_mode=RealKvHashMode.PARTIAL),
+            _bands=(band_c,),
+            _swa_window_size=0,
+            state_canary=None,
+        )
+        sink_c = CanaryMetricsSink()
+        ev_c = evaluate_pd_canary_admission(
+            reqs=[req_c],
+            canary_manager=cm_c,
+            req_to_token_pool=pool_c,
+            metrics_sink=sink_c,
+        )
+        self.assertEqual(ev_c.fail, [0])
+        self.assertEqual(ev_c.unavail, [0])
+        self.assertEqual(
+            sink_c.snapshot()["pd_admission"].get(("canary", "pass"), 0), 1
+        )
+
+    def test_missing_mamba_slot_on_one_tp_rank_aborts_only_affected_row_and_preserves_sibling(
+        self,
+    ):
+        device = _device()
+        p0, p1 = [21, 22, 23, 24], [31, 32, 33, 34]
+        band, _, pool = self._setup_kv_rows(device, [p0, p1], holds_state_slots=True)
+        state_mgr, _ = _make_state_mgr(device)
+        cm = NS(
+            config=NS(mode=CanaryMode.ABORT, real_kv_hash_mode=RealKvHashMode.PARTIAL),
+            _bands=(band,),
+            _swa_window_size=0,
+            state_canary=state_mgr,
+        )
+        req0_r0 = _make_req(
+            "r0-missing-on-r1", p0, req_pool_idx=1, holds_mamba=True, mamba_pool_idx=1
+        )
+        req1_r0 = _make_req(
+            "r1-healthy", p1, req_pool_idx=2, holds_mamba=True, mamba_pool_idx=2
+        )
+        state_mgr.seal_req_at_boundary(req0_r0, slot=1, boundary_len=4)
+        state_mgr.seal_req_at_boundary(req1_r0, slot=2, boundary_len=4)
+
+        # Rank 0 has both slots held & sealed -> clean.
+        ev_r0 = evaluate_pd_canary_admission(
+            reqs=[req0_r0, req1_r0], canary_manager=cm, req_to_token_pool=pool
+        )
+        self.assertEqual(ev_r0.fail, [0, 0])
+        self.assertEqual(ev_r0.unavail, [0, 0])
+
+        # A stale mapping can point at a healthy sibling's slot. Only the
+        # request with the wrong expected prefix should fail admission.
+        req0_r0.kv.mamba_pool_idx = req1_r0.kv.mamba_pool_idx
+        aliased = evaluate_pd_canary_admission(
+            reqs=[req0_r0, req1_r0], canary_manager=cm, req_to_token_pool=pool
+        )
+        self.assertEqual(aliased.fail, [1, 0])
+
+        # Rank 1 lost holds_mamba on row 0 while row 1 remains healthy.
+        req0_r1 = _make_req(
+            "r0-missing-on-r1", p0, req_pool_idx=1, holds_mamba=False, mamba_pool_idx=1
+        )
+        req1_r1 = _make_req(
+            "r1-healthy", p1, req_pool_idx=2, holds_mamba=True, mamba_pool_idx=2
+        )
+        sink_r1 = CanaryMetricsSink()
+        ev_r1 = evaluate_pd_canary_admission(
+            reqs=[req0_r1, req1_r1],
+            canary_manager=cm,
+            req_to_token_pool=pool,
+            metrics_sink=sink_r1,
+        )
+        self.assertEqual(ev_r1.fail, [0, 0])
+        self.assertEqual(ev_r1.unavail, [1, 0])
+        self.assertIn("missing recurrent state slot", ev_r1.messages[0])
+        self.assertEqual(
+            sink_r1.snapshot()["pd_admission"].get(("canary", "unavail"), 0), 1
+        )
+        self.assertEqual(
+            sink_r1.snapshot()["pd_admission"].get(("canary", "pass"), 0), 1
+        )
+
+        # Simulated MAX all-reduce across rank 0 and rank 1 agrees on aborting row 0 only.
+        def _max_reduce(vals_r0, vals_r1):
+            return [max(a, b) for a, b in zip(vals_r0, vals_r1, strict=True)]
+
+        packed_r0 = [0, 0] + [0, 0] + ev_r0.fail + ev_r0.unavail
+        packed_r1 = [0, 0] + [0, 0] + ev_r1.fail + ev_r1.unavail
+        reduced = _max_reduce(packed_r0, packed_r1)
+        dec_r0 = reduce_and_decide_dual_run(
+            num_reqs=2,
+            checksum_active=False,
+            checksum_eval=AdmissionEvalResult(fail=[0, 0], unavail=[0, 0]),
+            canary_mode=CanaryMode.ABORT,
+            canary_eval=ev_r0,
+            tp_cpu_group=None,
+            mandatory_canary_expectation=True,
+            all_reduce_fn=lambda _vals, _g, _op: list(reduced),
+        )
+        dec_r1 = reduce_and_decide_dual_run(
+            num_reqs=2,
+            checksum_active=False,
+            checksum_eval=AdmissionEvalResult(fail=[0, 0], unavail=[0, 0]),
+            canary_mode=CanaryMode.ABORT,
+            canary_eval=ev_r1,
+            tp_cpu_group=None,
+            mandatory_canary_expectation=True,
+            all_reduce_fn=lambda _vals, _g, _op: list(reduced),
+        )
+        self.assertEqual(dec_r0.abort_indices, [0])
+        self.assertEqual(dec_r1.abort_indices, [0])
+
+    def test_input_embeds_and_short_token_history_do_not_raise_or_double_count_and_keep_kv_checks(
+        self,
+    ):
+        import sglang.srt.kv_canary.pd_admission as pd_mod
+
+        device = _device()
+        p_ok, p_emb, p_short = [41, 42, 43, 44], [51, 52, 53, 54], [61, 62]
+        band, k_cache, pool = self._setup_kv_rows(
+            device, [p_ok, p_emb, [61, 62, 63, 64]], holds_state_slots=True
+        )
+        state_mgr, _ = _make_state_mgr(device)
+        cm = NS(
+            config=NS(mode=CanaryMode.ABORT, real_kv_hash_mode=RealKvHashMode.PARTIAL),
+            _bands=(band,),
+            _swa_window_size=0,
+            state_canary=state_mgr,
+        )
+        req_ok = _make_req(
+            "ok", p_ok, req_pool_idx=1, holds_mamba=True, mamba_pool_idx=1
+        )
+        state_mgr.seal_req_at_boundary(req_ok, slot=1, boundary_len=4)
+        req_emb = _make_req(
+            "emb",
+            p_emb,
+            req_pool_idx=2,
+            holds_mamba=True,
+            mamba_pool_idx=2,
+            input_embeds=torch.zeros((4, 8)),
+        )
+        req_short = _make_req(
+            "short-hist",
+            p_short,
+            req_pool_idx=3,
+            holds_mamba=True,
+            mamba_pool_idx=3,
+        )
+        from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+
+        req_health = _make_req(
+            f"{HEALTH_CHECK_RID_PREFIX}1", p_ok, req_pool_idx=1, holds_mamba=False
+        )
+        req_empty = _make_req("empty", [], req_pool_idx=1, holds_mamba=False)
+
+        # Force pre_alloc_fill_len to report 4 for req_short (2 committed tokens < 4),
+        # exercising the exact short-history path that previously raised ValueError
+        # inside compute_req_expected_prefix_tag before TP all-reduce.
+        orig_fill = pd_mod.pre_alloc_fill_len
+
+        def _fake_fill(r):
+            if r.rid == "short-hist":
+                return 4
+            return orig_fill(r)
+
+        sink = CanaryMetricsSink()
+        with mock.patch.object(pd_mod, "pre_alloc_fill_len", _fake_fill):
+            ev = evaluate_pd_canary_admission(
+                reqs=[req_ok, req_emb, req_short, req_health, req_empty],
+                canary_manager=cm,
+                req_to_token_pool=pool,
+                metrics_sink=sink,
+            )
+        self.assertEqual(ev.fail, [0, 0, 0, 0, 0])
+        self.assertEqual(ev.unavail, [0, 1, 1, 0, 0])
+        self.assertEqual(state_mgr.unverifiable_count, 1)
+        adm = sink.snapshot()["pd_admission"]
+        self.assertEqual(adm.get(("canary", "pass"), 0), 1)
+        self.assertEqual(adm.get(("canary", "unavail"), 0), 2)
+
+        # Diagnostic mode still catches real-KV byte corruption on input_embeds rows!
+        k_cache[5].view(torch.uint8)[0] ^= 0xFF
+        ev_diag = evaluate_pd_canary_admission(
+            reqs=[req_emb], canary_manager=cm, req_to_token_pool=pool
+        )
+        self.assertEqual(ev_diag.fail, [1])
+        self.assertEqual(ev_diag.unavail, [1])
+
+        # All-abort batch followed by healthy subsequent reuse.
+        k_cache[5].view(torch.uint8)[0] ^= 0xFF
+        ev_all_bad = evaluate_pd_canary_admission(
+            reqs=[
+                req_emb,
+                _make_req("no-slot", p_ok, req_pool_idx=1, holds_mamba=False),
+            ],
+            canary_manager=cm,
+            req_to_token_pool=pool,
+        )
+        dec_all = reduce_and_decide_dual_run(
+            num_reqs=2,
+            checksum_active=False,
+            checksum_eval=AdmissionEvalResult(fail=[0, 0], unavail=[0, 0]),
+            canary_mode=CanaryMode.ABORT,
+            canary_eval=ev_all_bad,
+            tp_cpu_group=None,
+            mandatory_canary_expectation=True,
+            all_reduce_fn=lambda vals, _g, _op: vals,
+        )
+        self.assertEqual(dec_all.abort_indices, [0, 1])
+
+        ev_reuse = evaluate_pd_canary_admission(
+            reqs=[req_ok], canary_manager=cm, req_to_token_pool=pool
+        )
+        self.assertEqual(ev_reuse.fail, [0])
+        self.assertEqual(ev_reuse.unavail, [0])
 
 
 if __name__ == "__main__":

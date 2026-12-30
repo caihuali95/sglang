@@ -499,6 +499,7 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
     instead of a mismatch on every request. Positive int64 and never 0, which
     marks "no digest" in the metadata row.
     """
+    wire_keys = tuple(getattr(kv_args, "state_wire_keys", None) or ())
     layout = (
         kv_args.page_size,
         kv_args.kv_cache_dtype_str,
@@ -509,6 +510,11 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
         [list(lens) for lens in kv_args.state_item_lens],
         list(getattr(kv_args, "state_window_tails", None) or ()),
     )
+    state_canary_keys = [
+        k for k in wire_keys if isinstance(k, str) and k.startswith("kv_canary.state.")
+    ]
+    if state_canary_keys:
+        layout = (*layout, state_canary_keys)
     raw = hashlib.blake2b(repr(layout).encode(), digest_size=8).digest()
     return int.from_bytes(raw, "big") >> 1 | 1
 
@@ -541,6 +547,35 @@ class PeerIncompatibilityError(RuntimeError):
     """A permanent wire mismatch. Abort only requests sent to this peer."""
 
 
+def state_canary_entries(
+    wire: Optional[List[List[Optional[str]]]],
+) -> List[List[Optional[str]]]:
+    """The recurrent-state canary entries of a state wire, as [state type, wire key]."""
+    from sglang.srt.kv_canary.state_canary import is_state_canary_wire_key
+
+    return [
+        entry[:2]
+        for entry in wire or []
+        if len(entry) >= 2 and is_state_canary_wire_key(entry[1])
+    ]
+
+
+def _wire_has_canary_protection(wire: Optional[List[List[Optional[str]]]]) -> bool:
+    return bool(canary_label_entries(wire) or state_canary_entries(wire))
+
+
+def _validate_state_canary_keys(wire: Optional[List[List[Optional[str]]]]) -> None:
+    from sglang.srt.kv_canary.state_canary import parse_state_canary_wire_key
+
+    for _, key in state_canary_entries(wire):
+        try:
+            parse_state_canary_wire_key(key)
+        except ValueError as exc:
+            raise PeerIncompatibilityError(
+                f"PD state entry mismatch: unsupported KV canary state wire recipe: {exc}"
+            ) from exc
+
+
 def check_state_wire(
     prefill_wire: Optional[List[List[Optional[str]]]],
     decode_wire: Optional[List[List[Optional[str]]]],
@@ -552,11 +587,13 @@ def check_state_wire(
     missing peer metadata (``None``) and mixed-version recipes are refused in
     both directions.
     """
+    _validate_state_canary_keys(prefill_wire)
+    _validate_state_canary_keys(decode_wire)
     if prefill_wire == decode_wire:
         return
     if prefill_wire is None or decode_wire is None:
         present = prefill_wire if prefill_wire is not None else decode_wire
-        if canary_label_entries(present):
+        if _wire_has_canary_protection(present):
             missing_role = "prefill" if prefill_wire is None else "decode"
             raise PeerIncompatibilityError(
                 f"PD state entry mismatch: the {missing_role} server reported no "
@@ -566,6 +603,7 @@ def check_state_wire(
             )
         return
     from sglang.srt.disaggregation.base.conn import KV_CANARY_STATE_TYPES, StateType
+    from sglang.srt.kv_canary.state_canary import is_state_canary_wire_key
 
     # Compare ordered KV canary label entries before pool-kind classification:
     # static canary entries carry non-None wire keys, which must not masquerade
@@ -580,6 +618,16 @@ def check_state_wire(
             "--kv-canary-real-data and, for MHA fingerprints, the same "
             "SGLANG_KV_CANARY_ENABLE_MHA_V."
         )
+    prefill_state_canary = state_canary_entries(prefill_wire)
+    decode_state_canary = state_canary_entries(decode_wire)
+    if prefill_state_canary != decode_state_canary:
+        raise PeerIncompatibilityError(
+            "PD state entry mismatch: the prefill server registers KV canary "
+            f"state recipes {prefill_state_canary}, the decode server "
+            f"{decode_state_canary} (state type, versioned layout recipe). "
+            "Run both servers with matching --kv-canary versions, shard layouts, "
+            "and recurrent-state protection."
+        )
     if len(prefill_wire) == len(decode_wire):
         prefill_non_canary = [
             e for e in prefill_wire if e[0] not in KV_CANARY_STATE_TYPES
@@ -588,8 +636,14 @@ def check_state_wire(
             e for e in decode_wire if e[0] not in KV_CANARY_STATE_TYPES
         ]
         if prefill_non_canary and decode_non_canary:
-            prefill_kinds = {entry[1] is None for entry in prefill_non_canary}
-            decode_kinds = {entry[1] is None for entry in decode_non_canary}
+            prefill_kinds = {
+                entry[1] is None or is_state_canary_wire_key(entry[1])
+                for entry in prefill_non_canary
+            }
+            decode_kinds = {
+                entry[1] is None or is_state_canary_wire_key(entry[1])
+                for entry in decode_non_canary
+            }
             if prefill_kinds != decode_kinds:
                 raise PeerIncompatibilityError(
                     f"PD state entry mismatch: prefill server registers {prefill_wire}, "

@@ -73,7 +73,7 @@ Add the following buffers when you enable the corresponding diagnostics.
 
 The cached read state depends only on the lane count. Write scratch must cover long prompts, mixed batches and padded prefill graphs. The planner accepts up to 4,096 lanes and 2,147,483,647 live cached references per launch.
 
-Budget separately for labels, graph buffers, results in flight, reporting and sweeps. A clipped draft reuses the packed IDs of each step. Each inner forward keeps a four-byte status value until the manager reports it.
+For a checked recurrent state, include the 16-byte record per tracked state slot and associated work buffers. Budget separately for labels, graph buffers, results in flight, reporting and sweeps. A clipped draft reuses the packed IDs of each step. Each inner forward keeps a four-byte status value until the manager reports it.
 
 ## Investigate a violation
 
@@ -125,11 +125,11 @@ The canary rejects TRT-LLM MLA for prefill and draft extend because uncached eag
 | --- | --- |
 | MHA and multi-head latent attention (MLA) | Checks token rows. MLA fingerprints cover the latent row from the first retained layer. |
 | Sliding-window attention | Checks the full and retained window rows separately. Per-request rings and windows over MLA are unsupported. Triton window decode can drop a required cached token and is refused. |
-| Hybrid linear attention | Checks attention KV. A hybrid linear KV pool excludes pipeline parallelism, speculative decoding and `--kv-canary abort` (until recurrent-state verification is wired). |
+| Hybrid linear attention | Checks attention KV and the supported target state entries. A hybrid linear KV pool excludes pipeline parallelism and speculative decoding. A separate request state pool on a sliding-window model has its own eligibility checks. |
 | HND and vectorized 5-D layouts | Use a single pipeline stage without speculative decoding or disaggregated serving. Vectorized 5-D supports K fingerprinting only. |
 | DeepSeek sparse attention (DSA) | Excludes pipeline parallelism, disaggregated serving and speculative decoding. Requires a dense address table before sparse selection and one index key per token. Along with the latent row, the canary fingerprints index keys from the first layer that stores them, if any. Separate index scales are outside coverage. |
 | DeepSeek-V4 | Unsupported until the complete window is available before sparse selection. |
-| Disaggregated prefill and decode | Use fixed roles. Omit `--enable-pd-role-switch` when the canary is enabled. Enable compatible labels on both peers. Incompatible peers fail only their own requests. Use one pipeline stage on both peers. Different attention TP sizes require identical labels across ranks, such as identity-only labels. Use `cpu_tensor` for decode retraction and keep `--disaggregation-decode-host-receive-threshold 1`. The host pool cannot carry labels. A pool with native block scales omitted by backup cannot resume safely on decode. |
+| Disaggregated prefill and decode | Use fixed roles. Omit `--enable-pd-role-switch` when the canary is enabled. Enable compatible labels on both peers. Incompatible peers fail only their own requests. Use one pipeline stage on both peers. Recurrent state requires matching attention TP sizes and state recipes. Different attention TP sizes require identical labels across ranks, such as identity-only labels. Use `cpu_tensor` for decode retraction and keep `--disaggregation-decode-host-receive-threshold 1`. The host pool cannot carry labels. A pool with native block scales omitted by backup cannot resume safely on decode. |
 | Speculative decoding | Use fixed-step EAGLE, EAGLE3, or STANDALONE with top-k 1. Disable adaptive speculation. Single-layer EAGLE supports radix caching. For STANDALONE and multi-layer EAGLE, use `--disable-radix-cache` because a reused row can depend on a later token outside the matching key. Multi-layer EAGLE excludes pipeline parallelism and disaggregation. Its optional token check requires whole prompts. |
 | Draft attention | A draft that selects a sink and recent tokens requires Triton or FlashInfer MHA draft decode. The canary checks selected positions and consecutive links within each segment. It skips omitted tokens and links across gaps. Disaggregated single-layer EAGLE requires one full draft label band matching the target format and page size. Draft window labels cannot be transferred. |
 
@@ -145,9 +145,9 @@ During a weight reload with `recapture_cuda_graph=True`, the runner checks that 
 
 Use fixed roles and omit `--enable-pd-role-switch`. Enable the canary on both servers with the same pipeline parallel size and `--kv-canary-real-data` mode. For MHA fingerprints, also match `SGLANG_KV_CANARY_ENABLE_MHA_V`. A label negotiation failure affects only requests for that peer. Separate page-size and KV-dtype checks can still fail setup.
 
-For speculative decoding, PD supports only fixed-step, single-layer EAGLE with top-k 1. The canary rejects EAGLE3, STANDALONE and multi-layer EAGLE with PD. The draft needs one full-attention label band matching the target's format and page size. PD cannot transfer draft window labels.
+For speculative decoding, PD supports fixed-step, single-layer EAGLE, DFLASH and DSPARK with top-k 1. The canary rejects EAGLE3, STANDALONE and multi-layer EAGLE with PD. The draft needs one full-attention label band matching the target's format and page size. PD cannot transfer draft window labels.
 
-When attention tensor parallel (TP) sizes differ, one size must divide the other and every rank must write identical labels. TP 4 to 2 and TP 2 to 4 meet the divisibility rule. TP 3 to 2 fails it.
+When attention tensor parallel (TP) sizes differ, one size must divide the other and every rank must write identical labels. TP 4 to 2 and TP 2 to 4 meet the divisibility rule. TP 3 to 2 fails it. Recurrent-state protection requires matching attention TP sizes.
 
 | KV layout when attention TP sizes differ | Allowed `--kv-canary-real-data` modes |
 | --- | --- |
@@ -155,6 +155,12 @@ When attention tensor parallel (TP) sizes differ, one size must divide the other
 | Replicated MLA on the target and any draft | `none`, `partial` or `all`. Every rank sees the same rows. |
 
 For decode retraction with backup, use `--disaggregation-decode-retraction-backup cpu_tensor` and keep `--disaggregation-decode-host-receive-threshold 1`. The host pool cannot carry labels. A pool whose backup omits native block scales cannot resume safely on decode.
+
+### Check recurrent state separately
+
+For supported static state pools, the target tracks recurrent state such as GDN, KDA and ShortConv alongside attention KV. A record binds a state digest to the committed prefix, its length, the cache sharing domain and the shard layout. It is stored per state slot, independently of the per-token KV labels. The KV fingerprint sampling setting does not describe the state check. Verify that the expected state entries and their records are preserved across reuse, transfer and restoration. A positive KV token count alone provides no state coverage evidence.
+
+Set `SGLANG_KV_CANARY_STATE_LAYERS` to choose which recurrent-state layers are digested: `all` (default, every state layer), `endpoints` (first and last layer per stream), `first` (layer 0 only), or `stride:<K>` (every `K`-th layer starting at 0). Selecting fewer layers reduces compute overhead at the cost of reduced detection coverage (mutations in omitted layers are not detected). The active layer policy and digest format (`kv_canary.state.v2.*`, alongside `kv_canary.v3.*` real-KV labels and `kv_canary.v2.none` identity labels) are bound into the PD wire recipe so mismatched peers refuse to pair before admission.
 
 ## How overlapping forwards work
 

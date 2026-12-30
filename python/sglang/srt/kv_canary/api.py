@@ -55,11 +55,6 @@ def install_canary(
         pool=model_runner.token_to_kv_pool,
         config=CanaryGateConfig.from_runtime(canary=config, runner=model_runner),
     )
-    if (
-        config.mode is CanaryMode.ABORT
-        and model_runner.req_to_token_pool.holds_state_slots
-    ):
-        raise RuntimeError("kv-canary: abort requires recurrent-state verification")
     perturb_config = PerturbConfig.from_env()
     device = torch.device(model_runner.device)
     # EAGLE draft worker pools rotate input_ids so slot ``p`` stores K/V for the token at position ``p+1``;
@@ -114,10 +109,8 @@ def install_canary(
         is_eagle_draft_decode=model_runner.is_draft_worker,
         runner_label=runner_label,
     )
-    if (
-        get_disagg().disaggregation_mode == "null"
-        and not model_runner.is_draft_worker
-        and model_runner.req_to_token_pool.holds_state_slots
+    if not model_runner.is_draft_worker and getattr(
+        model_runner.req_to_token_pool, "holds_state_slots", False
     ):
         state_obj = getattr(model_runner.req_to_token_pool, "state", None)
         state_pool = getattr(state_obj, "pool", None)
@@ -146,6 +139,16 @@ def install_canary(
                 state_canary,
                 runner_ids=getattr(model_runner, "runner_ids", None),
             )
+            # Invalidate cached PD state entries so StateType.MAMBA picks up the
+            # newly registered StaticStateCanarySlotState sibling and wire key.
+            pd_storage._state_entries = None
+        elif config.mode is CanaryMode.ABORT:
+            raise RuntimeError(
+                "kv-canary: --kv-canary abort requires recurrent-state canary "
+                "protection on a target with state slots, but no supported "
+                "MambaPool entries were attached"
+            )
+
     _attach_to_model_runner(model_runner=model_runner, manager=manager)
 
     # Single-line summary of every knob that controls canary behavior at boot time.

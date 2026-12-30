@@ -152,6 +152,15 @@ class TestKvLayoutSignature(unittest.TestCase):
         tails = make(state_window_tails=[128])
         self.assertEqual(tails, make(state_window_tails=[128]))
         self.assertNotEqual(tails, make(state_window_tails=[192]))
+        # Different state wire keys (canary label or state recipe versions)
+        # change the layout signature even when byte lengths match.
+        wired = make(state_wire_keys=["kv_canary.state.v2.0123456789abcdef"])
+        self.assertEqual(
+            wired, make(state_wire_keys=["kv_canary.state.v2.0123456789abcdef"])
+        )
+        self.assertNotEqual(
+            wired, make(state_wire_keys=["kv_canary.state.v2.fedcba9876543210"])
+        )
 
 
 class TestKvChecksumComputerConfig(unittest.TestCase):

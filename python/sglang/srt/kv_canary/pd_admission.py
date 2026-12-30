@@ -935,6 +935,13 @@ def evaluate_pd_canary_admission(
     swa_window = canary_manager._swa_window_size
     hash_mode = canary_manager.config.real_kv_hash_mode
 
+    def _mark_unavail(idx: int, msg: str) -> None:
+        if not unavail[idx]:
+            unavail[idx] = 1
+            messages[idx] = msg
+            if metrics_sink is not None:
+                metrics_sink.record_pd_admission(detector="canary", outcome="unavail")
+
     active_items: list[_BandAdmissionEntry] = []
     for i, req in enumerate(reqs):
         if is_health_check_req(req):
@@ -945,13 +952,11 @@ def evaluate_pd_canary_admission(
 
         expected_hash = compute_authoritative_terminal_hash(req, seq_len)
         if expected_hash is None:
-            unavail[i] = 1
-            messages[i] = (
+            _mark_unavail(
+                i,
                 f"kv-canary admission expectation unavailable "
-                f"req={getattr(req, 'rid', '?')} seq_len={seq_len}"
+                f"req={getattr(req, 'rid', '?')} seq_len={seq_len}",
             )
-            if metrics_sink is not None:
-                metrics_sink.record_pd_admission(detector="canary", outcome="unavail")
 
         req_row = req_to_token[req.kv.req_pool_idx]
         cache_protected = int(getattr(req.kv, "cache_protected_len", 0) or 0)
@@ -1031,6 +1036,102 @@ def evaluate_pd_canary_admission(
                 )
                 for idx, err in draft_errs.items():
                     req_errs[idx] = f"draft {err}"
+
+    # 3. Recurrent state (hybrid models), batched into ONE device sync across
+    # all clean arriving requests, then optional per-rank fault injector + metrics.
+    # Derive whether recurrent-state verification is required from the target
+    # pool independently of state_mgr / req.kv.holds_mamba so mandatory abort
+    # fails closed if a hybrid pool arrives without an attached state manager,
+    # missing state slot, or short committed token history.
+    requires_state = bool(getattr(req_to_token_pool, "holds_state_slots", False))
+    state_mgr = canary_manager.state_canary
+    if state_mgr is None:
+        if requires_state:
+            for base_entry in active_items:
+                i = base_entry.req_idx
+                if i in req_errs:
+                    continue
+                _mark_unavail(
+                    i,
+                    f"kv-canary state admission unavailable: target pool holds "
+                    f"state slots without an attached state canary manager "
+                    f"req={getattr(base_entry.req, 'rid', '?')} "
+                    f"seq_len={base_entry.seq_len}",
+                )
+    else:
+        from sglang.srt.kv_canary.state_canary import (
+            compute_req_expected_prefix_tag,
+            extract_req_sharing_domain,
+        )
+
+        state_items: list[tuple[int, torch.Tensor, int]] = []
+        has_state_sub_pool = runner_ids is not None and hasattr(
+            req_to_token_pool, "state_sub_pool"
+        )
+        state_id_map = (
+            runner_ids.state_ids(req_to_token_pool.state_sub_pool)
+            if has_state_sub_pool
+            else None
+        )
+        for base_entry in active_items:
+            i = base_entry.req_idx
+            if i in req_errs:
+                continue
+            req = base_entry.req
+            mamba_slot = getattr(req.kv, "mamba_pool_idx", None)
+            if not getattr(req.kv, "holds_mamba", False) or mamba_slot is None:
+                _mark_unavail(
+                    i,
+                    f"kv-canary state admission unavailable: hybrid request "
+                    f"missing recurrent state slot "
+                    f"req={getattr(req, 'rid', '?')} seq_len={base_entry.seq_len}",
+                )
+                continue
+            if base_entry.expected_hash is None:
+                _, unverifiable = extract_req_sharing_domain(req)
+                if unverifiable:
+                    state_mgr.unverifiable_count += 1
+                continue
+            tag = compute_req_expected_prefix_tag(
+                req,
+                boundary_len=base_entry.seq_len,
+                role=state_mgr.role,
+                require_verifiable=False,
+            )
+            if tag is None:
+                state_mgr.unverifiable_count += 1
+                _mark_unavail(
+                    i,
+                    f"kv-canary state admission expectation unavailable "
+                    f"req={getattr(req, 'rid', '?')} seq_len={base_entry.seq_len}",
+                )
+                continue
+            slot = mamba_slot.unsqueeze(0)
+            if state_id_map is not None:
+                slot = state_id_map.ids(slot)
+            state_items.append((i, slot.reshape(1), int(tag)))
+
+        if state_items:
+            ws_state = _get_admission_workspace(state_mgr.device)
+            tags_dev, _ = ws_state.stage_term_inputs(
+                [tag for _, _, tag in state_items], [0] * len(state_items)
+            )
+            slots = (
+                state_items[0][1]
+                if len(state_items) == 1
+                else torch.cat([slot for _, slot, _ in state_items])
+            )
+            failures = state_mgr.verify_slots(
+                slots.to(device=state_mgr.device, dtype=torch.int64),
+                tags_dev,
+                source="pd_decode_arrival",
+                sync=True,
+                raise_on_failure=False,
+            )
+            # A physical slot can be referenced by more than one request.
+            for failure in failures:
+                i = state_items[failure.batch_index][0]
+                req_errs[i] = failure.format_message()
 
     for base_entry in active_items:
         i = base_entry.req_idx
