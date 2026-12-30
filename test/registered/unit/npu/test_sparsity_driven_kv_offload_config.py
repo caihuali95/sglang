@@ -437,7 +437,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                     ),
                 ),
             ),
-            fused_entry_bytes=lambda _: None,
+            planned_entry_bytes=lambda _: None,
         )
 
         with (
