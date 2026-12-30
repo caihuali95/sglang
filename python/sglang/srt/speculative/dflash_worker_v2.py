@@ -734,6 +734,18 @@ class DFlashWorkerV2(BaseSpecWorker):
             ).corrector
             is not None
         )
+        if self.model_runner.canary_manager is not None:
+            if self.use_compact_draft_cache:
+                raise ValueError(
+                    "kv-canary: compact windowed DFLASH draft caches "
+                    "(--speculative-draft-window-size) are not qualified under "
+                    "static KV canary yet"
+                )
+            if self.has_corrector:
+                raise ValueError(
+                    "kv-canary: DFLASH corrector ring buffers are not qualified "
+                    "under static KV canary yet"
+                )
         if self.has_corrector:
             disagg = get_disagg()
             check_corrector_pd_transfer(
@@ -1472,6 +1484,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             self.draft_model_runner.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+            if self.draft_model_runner.canary_manager is not None:
+                self.draft_model_runner.canary_manager.mark_init_finished()
+                if (
+                    self.draft_model_runner.canary_manager.injected_draft is not None
+                    and self.model_runner.canary_manager is not None
+                    and not self.use_compact_draft_cache
+                ):
+                    self.draft_model_runner.canary_manager.injected_draft.attach_target_manager(
+                        self.model_runner.canary_manager
+                    )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
         if capture_decode_cuda_graph and self._use_aux_graph:
@@ -3870,6 +3892,26 @@ class DFlashWorkerV2(BaseSpecWorker):
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._note_non_decode_step()
             self._wait_for_fused_hicache_load(batch)
+            # Pre-resolve draft predecessor seeds BEFORE target prefill /
+            # shared_read_done can release scheduler-shared tables.
+            manager = self.draft_model_runner.canary_manager
+            draft_canary = manager.injected_draft if manager is not None else None
+            prefill_draft_seeds = None
+            if (
+                not batch.forward_mode.is_idle()
+                and batch.prefix_lens is not None
+                and draft_canary is not None
+                and self.draft_kv_ring is None
+            ):
+                prefill_draft_seeds = draft_canary.resolve_seed_slots(
+                    req_pool_indices=batch.req_pool_indices,
+                    prefix_lens=async_h2d(
+                        batch.prefix_lens,
+                        dtype=torch.int64,
+                        device=batch.req_pool_indices.device,
+                    ),
+                    req_to_token_pool=self.draft_model_runner.req_to_token_pool,
+                )
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
@@ -3948,16 +3990,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_hidden, extra_hidden = self._split_target_hidden(
                 logits_output.hidden_states
             )
+            swa_draft_loc = (
+                None
+                if self.draft_kv_ring is not None
+                else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
+            )
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=target_hidden,
                 cache_loc=draft_cache_loc,
-                swa_cache_loc=(
-                    None
-                    if self.draft_kv_ring is not None
-                    else self._draft_write_ids(
-                        iteration_ids, IdSpaceKind.SLIDING_WINDOW
-                    )
-                ),
+                swa_cache_loc=swa_draft_loc,
                 positions=positions,
                 extend_lens=ctx_lens,
                 corrector_locs=(
@@ -3971,6 +4012,18 @@ class DFlashWorkerV2(BaseSpecWorker):
                     else None
                 ),
             )
+            if draft_canary is not None and self.draft_kv_ring is None:
+                draft_canary.commit_prefill_rows(
+                    req_pool_indices=batch.req_pool_indices,
+                    prefix_lens=draft_seq_lens,
+                    extend_lens=ctx_lens,
+                    input_ids=batch.input_ids,
+                    positions=positions,
+                    cache_loc=draft_cache_loc,
+                    swa_cache_loc=swa_draft_loc,
+                    req_to_token_pool=self.draft_model_runner.req_to_token_pool,
+                    precomputed_seeds=prefill_draft_seeds,
+                )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
@@ -4315,10 +4368,18 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         self._join_aux()
         skip_draft_forward = self._should_skip_draft_forward(batch)
+        manager = self.draft_model_runner.canary_manager
+        draft_canary = manager.injected_draft if manager is not None else None
         if skip_draft_forward:
             draft_out = None
             draft_logits_output = None
         else:
+            if draft_canary is not None and self.draft_kv_ring is None:
+                draft_canary.verify_cached_prefix(
+                    req_pool_indices=batch.req_pool_indices,
+                    prefix_lens=draft_seq_lens,
+                    req_to_token_pool=self.draft_model_runner.req_to_token_pool,
+                )
             with (
                 torch.inference_mode(),
                 draft_tp_context(self.draft_parallel_layout),
@@ -4537,6 +4598,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
 
         # --- 2) Target verify.
+        # Pre-resolve owned draft predecessor seeds BEFORE target verify /
+        # shared_read_done so side-stream commit never reads req_to_token late.
+        decode_draft_seeds = None
+        if draft_canary is not None and ring_block_locs is None:
+            decode_draft_seeds = draft_canary.resolve_seed_slots(
+                req_pool_indices=batch.req_pool_indices[:bs],
+                prefix_lens=prefix_lens[:bs],
+                req_to_token_pool=self.draft_model_runner.req_to_token_pool,
+            )
         # TARGET_VERIFY uses standard causal masking; custom masks are unnecessary here.
         custom_mask = None
 
@@ -4749,6 +4819,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             if ring_block_locs is not None
             else self._draft_write_ids(iteration_ids)
         )
+        swa_decode_loc = (
+            None
+            if ring_block_locs is not None
+            else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
+        )
         self._append_target_hidden_decode(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -4764,12 +4839,28 @@ class DFlashWorkerV2(BaseSpecWorker):
                 if self.corrector is not None
                 else None
             ),
-            swa_cache_loc=(
-                None
-                if ring_block_locs is not None
-                else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
-            ),
+            swa_cache_loc=swa_decode_loc,
         )
+        if draft_canary is not None and ring_block_locs is None:
+            producing_stream = self._aux_stream if self._aux_pending else None
+            draft_canary.commit_decode_rows(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                commit_lens=accept.accept_lens,
+                verify_ids_2d=draft_tokens,
+                positions_2d=positions_2d,
+                cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
+                swa_cache_loc_2d=(
+                    swa_decode_loc.view(verify_out_cache_loc_2d.shape)
+                    if swa_decode_loc is not None
+                    else None
+                ),
+                req_to_token_pool=self.draft_model_runner.req_to_token_pool,
+                producing_stream=producing_stream,
+                precomputed_seeds=decode_draft_seeds,
+            )
+            if self._aux_pending and self._aux_done is not None:
+                self._aux_done.record(self._aux_stream)
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None

@@ -161,7 +161,7 @@ def stamp_fake_transfer_handoff(
     target_canary: CanaryManager,
     draft_worker: BaseSpecWorker | None,
 ) -> None:
-    """Stamp the same retained rows for the target and any EAGLE draft runners."""
+    """Stamp the same retained rows for the target and its draft runners."""
     slots, retained_from = storage.prompt_rows(req)
 
     def stamp(manager: CanaryManager) -> None:

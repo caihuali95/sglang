@@ -32,13 +32,39 @@ if TYPE_CHECKING:
     from sglang.srt.kv_canary.config import CanaryConfig
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
-# Speculative algorithms whose draft forwards run inside the canary bracket.
-_BRACKETED_SPEC_ALGORITHMS = frozenset({"EAGLE", "EAGLE3", "STANDALONE"})
+# Speculative algorithms whose draft forwards or injected-draft commits are
+# verified by the KV canary.
+_BRACKETED_SPEC_ALGORITHMS = frozenset(
+    {"EAGLE", "EAGLE3", "STANDALONE", "DFLASH", "DSPARK"}
+)
+_COMPACT_VERIFY_SPEC_ALGORITHMS = frozenset({"DFLASH", "DSPARK"})
+_PD_SPEC_ALGORITHMS = frozenset({"EAGLE", "DFLASH", "DSPARK"})
 _MHA_BACKENDS = frozenset({"triton", "flashinfer", "fa3", "fa4", "trtllm_mha"})
 _MLA_BACKENDS = frozenset(
     {"flashinfer", "flashmla", "trtllm_mla", "triton", "fa3", "fa4"}
 )
 _DRAFT_WINDOW_BACKENDS = frozenset({"triton", "flashinfer"})
+
+
+def _has_dflash_corrector(runner: object, algorithm: Optional[str]) -> bool:
+    """Detect DFLASH corrector ring buffers from resolved draft HF metadata
+    (available at install time before DFlashWorkerV2 creates corrector_context)."""
+    if getattr(runner, "corrector_context", None) is not None:
+        return True
+    if (algorithm or "").upper() != "DFLASH":
+        return False
+    draft_cfg = getattr(
+        getattr(getattr(runner, "spec_aux_config", None), "draft_model_config", None),
+        "hf_config",
+        None,
+    )
+    if draft_cfg is None and getattr(runner, "is_draft_worker", False):
+        draft_cfg = getattr(getattr(runner, "model_config", None), "hf_config", None)
+    if draft_cfg is None:
+        return False
+    from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
+
+    return parse_dflash_draft_config(draft_hf_config=draft_cfg).corrector is not None
 
 
 class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
@@ -67,6 +93,9 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
     speculative_algorithm: Optional[str] = None
     speculative_eagle_topk: Optional[int] = None
     speculative_adaptive: bool = False
+    speculative_draft_window_size: Optional[int] = None
+    speculative_dflash_draft_kv_ring: bool = False
+    has_corrector_ring: bool = False
     enable_multi_layer_eagle: bool = False
     disable_radix_cache: bool = False
     verify_token_check: bool = False
@@ -130,6 +159,15 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
             speculative_algorithm=spec.speculative_algorithm,
             speculative_eagle_topk=spec.speculative_eagle_topk,
             speculative_adaptive=bool(spec.speculative_adaptive),
+            speculative_draft_window_size=getattr(
+                spec, "speculative_draft_window_size", None
+            ),
+            speculative_dflash_draft_kv_ring=bool(
+                getattr(spec, "speculative_dflash_draft_kv_ring", False)
+            ),
+            has_corrector_ring=_has_dflash_corrector(
+                runner, spec.speculative_algorithm
+            ),
             enable_multi_layer_eagle=spec.enable_multi_layer_eagle,
             disable_radix_cache=get_memory().disable_radix_cache,
             verify_token_check=canary.enable_verify_token_assert,
@@ -149,10 +187,6 @@ _BOOL_CONFIG_RULES: tuple[tuple[str, str], ...] = (
     ("enable_mis", "multi-item scoring rewrites token positions"),
     ("dllm", "diffusion language models do not write causal prefixes"),
     ("prefill_cp", "prefill context parallelism partitions the attention rows"),
-    (
-        "compact_verify",
-        "compact ragged verification requires variable candidate widths",
-    ),
     ("piecewise_prefill", "piecewise prefill graphs cannot bracket all KV reads"),
     (
         "enable_pd_role_switch",
@@ -381,6 +415,11 @@ def _config_refusals(config: CanaryGateConfig) -> list[str]:
         reasons.append(
             "--radix-cache-backend=flexkv: FlexKV restores KV without its labels"
         )
+    if (
+        config.compact_verify
+        and config.speculative_algorithm not in _COMPACT_VERIFY_SPEC_ALGORITHMS
+    ):
+        reasons.append("compact ragged verification requires variable candidate widths")
     if config.dcp_size > 1:
         reasons.append("--dcp-size > 1")
     if config.disaggregation_mode == "decode" and (
@@ -445,7 +484,21 @@ def _spec_refusals(config: CanaryGateConfig) -> list[str]:
             "--speculative-adaptive: adaptive speculative step counts are not "
             "supported with KV canary yet"
         )
-    if config.disaggregation_mode != "null" and algorithm != "EAGLE":
+    if algorithm == "DFLASH" and config.speculative_draft_window_size is not None:
+        reasons.append(
+            "--speculative-draft-window-size: compact windowed DFLASH draft caches "
+            "are not qualified under static KV canary yet"
+        )
+    if config.speculative_dflash_draft_kv_ring:
+        reasons.append(
+            "--speculative-dflash-draft-kv-ring: per-request DFLASH draft rings "
+            "are not qualified under static KV canary yet"
+        )
+    if config.has_corrector_ring:
+        reasons.append(
+            "DFLASH corrector ring buffers are not qualified under static KV canary yet"
+        )
+    if config.disaggregation_mode != "null" and algorithm not in _PD_SPEC_ALGORITHMS:
         reasons.append(f"--speculative-algorithm {algorithm} with PD disaggregation")
     return reasons
 

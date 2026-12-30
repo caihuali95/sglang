@@ -23,6 +23,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -1026,6 +1027,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.draft_model_runner.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+            if self.draft_model_runner.canary_manager is not None:
+                self.draft_model_runner.canary_manager.mark_init_finished()
+                if (
+                    self.draft_model_runner.canary_manager.injected_draft is not None
+                    and self.model_runner.canary_manager is not None
+                ):
+                    self.draft_model_runner.canary_manager.injected_draft.attach_target_manager(
+                        self.model_runner.canary_manager
+                    )
 
     def set_draft_sampler_buffers(self, buffers) -> None:
         self._draft_sampler_buffers = buffers
@@ -1206,6 +1216,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         # Placing the draft KV reads scheduler-shared tables, which prefill
         # read-done releases once the target forward's own reads end.
         placement = self._kv_injector.place_prefill(batch)
+        manager = self.draft_model_runner.canary_manager
+        draft_canary = manager.injected_draft if manager is not None else None
+        prefill_draft_seeds = None
+        if draft_canary is not None and self._kv_injector.swa_ring_size is None:
+            prefill_draft_seeds = draft_canary.resolve_seed_slots(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=async_h2d(
+                    batch.prefix_lens,
+                    dtype=torch.int64,
+                    device=placement.positions.device,
+                ),
+                req_to_token_pool=self.draft_model_runner.req_to_token_pool,
+            )
         batch_output = self.target_worker.forward_batch_generation(
             batch,
             pp_proxy_tensors=pp_proxy_tensors,
@@ -1261,6 +1284,34 @@ class DSparkWorkerV2(BaseSpecWorker):
                 target_hidden=logits_output.hidden_states,
                 token_indices=logits_output.hidden_states_token_indices,
                 target_hidden_is_projected=target_hidden_is_projected,
+            )
+        if draft_canary is not None and self._kv_injector.swa_ring_size is None:
+            sel_placement = (
+                placement.select(logits_output.hidden_states_token_indices)
+                if logits_output.hidden_states_token_indices is not None
+                else placement
+            )
+            sel_ids = (
+                batch.input_ids.index_select(
+                    0, logits_output.hidden_states_token_indices
+                )
+                if logits_output.hidden_states_token_indices is not None
+                else batch.input_ids
+            )
+            draft_canary.commit_prefill_rows(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=async_h2d(
+                    batch.prefix_lens, dtype=torch.int64, device=device
+                ),
+                extend_lens=async_h2d(
+                    batch.extend_lens, dtype=torch.int64, device=device
+                ),
+                input_ids=sel_ids,
+                positions=sel_placement.positions,
+                cache_loc=sel_placement.cache_loc,
+                swa_cache_loc=sel_placement.swa_loc,
+                req_to_token_pool=self.draft_model_runner.req_to_token_pool,
+                precomputed_seeds=prefill_draft_seeds,
             )
         self._on_prefill_target_hidden(batch, logits_output.hidden_states)
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
@@ -1603,6 +1654,17 @@ class DSparkWorkerV2(BaseSpecWorker):
                     else simulate_bonus_sampling_info.temperatures[:bs]
                 ),
             )
+        # Pre-resolve owned draft predecessor seeds BEFORE target verify /
+        # shared_read_done so post-verify commit never reads req_to_token late.
+        manager = self.draft_model_runner.canary_manager
+        draft_canary = manager.injected_draft if manager is not None else None
+        decode_draft_seeds = None
+        if draft_canary is not None and self._kv_injector.swa_ring_size is None:
+            decode_draft_seeds = draft_canary.resolve_seed_slots(
+                req_pool_indices=batch.req_pool_indices[:bs],
+                prefix_lens=prefix_lens[:bs],
+                req_to_token_pool=self.draft_model_runner.req_to_token_pool,
+            )
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1758,6 +1820,37 @@ class DSparkWorkerV2(BaseSpecWorker):
                     bs=bs,
                     run_compact=run_compact,
                 )
+        if draft_canary is not None and self._kv_injector.swa_ring_size is None:
+            commit_cache_loc = self._kv_injector.ids_for(verify_window.iteration_ids)
+            swa_commit_loc = (
+                verify_window.iteration_ids.write_ids(
+                    self.draft_model_runner.runner_ids,
+                    kind=IdSpaceKind.SLIDING_WINDOW,
+                )
+                if getattr(
+                    self.draft_model_runner.token_to_kv_pool,
+                    "full_to_swa_index_mapping",
+                    None,
+                )
+                is not None
+                else None
+            )
+            stride = int(verify_window.positions_2d.shape[1])
+            draft_canary.commit_decode_rows(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                commit_lens=accept.accept_lens,
+                verify_ids_2d=verify_ids_2d,
+                positions_2d=verify_window.positions_2d,
+                cache_loc_2d=commit_cache_loc.view(bs, stride),
+                swa_cache_loc_2d=(
+                    swa_commit_loc.view(bs, stride)
+                    if swa_commit_loc is not None
+                    else None
+                ),
+                req_to_token_pool=self.draft_model_runner.req_to_token_pool,
+                precomputed_seeds=decode_draft_seeds,
+            )
         logits_output.hidden_states = None
 
         self._observers.observe_verify_step(

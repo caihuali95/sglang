@@ -1158,6 +1158,137 @@ class TestEffectiveDraftPrefillRouteValidation(CustomTestCase):
 
 
 class TestHardeningGates(CustomTestCase):
+    def test_injected_draft_gate_boundaries(self):
+        mha = _mha_pool()
+        hybrid = _hybrid_linear_pool(mha)
+        for algo in ("DFLASH", "DSPARK"):
+            # Colocated fixed, compact ragged, and Static PD all pass.
+            for kwargs in (
+                dict(compact_verify=False, disaggregation_mode="null"),
+                dict(compact_verify=True, disaggregation_mode="null"),
+                dict(compact_verify=False, disaggregation_mode="prefill"),
+                dict(compact_verify=True, disaggregation_mode="decode"),
+            ):
+                refuse_unsupported_at_install(
+                    pool=mha,
+                    config=CanaryGateConfig(
+                        backends=("fa4", "fa4"),
+                        speculative_algorithm=algo,
+                        **kwargs,
+                    ),
+                )
+            # Hybrid linear + spec stays refused until qualified.
+            with self.assertRaisesRegex(ValueError, "hybrid linear attention"):
+                refuse_unsupported_at_install(
+                    pool=hybrid,
+                    config=CanaryGateConfig(
+                        backends=("fa4", "fa4"),
+                        speculative_algorithm=algo,
+                    ),
+                )
+
+        # Compact windowed DFLASH draft cache, per-request draft ring, and
+        # corrector ring are refused in Static mode (while DSPARK compact_verify passes).
+        with self.assertRaisesRegex(ValueError, "draft-window-size"):
+            refuse_unsupported_at_install(
+                pool=mha,
+                config=CanaryGateConfig(
+                    backends=("flashinfer", "flashinfer"),
+                    speculative_algorithm="DFLASH",
+                    speculative_draft_window_size=128,
+                ),
+            )
+        with self.assertRaisesRegex(ValueError, "draft-kv-ring"):
+            refuse_unsupported_at_install(
+                pool=mha,
+                config=CanaryGateConfig(
+                    backends=("fa4", "fa4"),
+                    speculative_algorithm="DFLASH",
+                    speculative_dflash_draft_kv_ring=True,
+                ),
+            )
+        with self.assertRaisesRegex(ValueError, "corrector ring"):
+            refuse_unsupported_at_install(
+                pool=mha,
+                config=CanaryGateConfig(
+                    backends=("fa4", "fa4"),
+                    speculative_algorithm="DFLASH",
+                    has_corrector_ring=True,
+                ),
+            )
+
+        # Exercise actual resolved draft HF metadata path in _has_dflash_corrector
+        # (with NO corrector_context on runner and draft_kv_ring=False).
+        from sglang.srt.kv_canary.gate import _has_dflash_corrector
+
+        corrector_draft_hf = SimpleNamespace(
+            num_hidden_layers=2,
+            block_size=8,
+            dflash_config={
+                "projector_type": "domino",
+                "conditional_head": "transformer",
+                "shift_label": False,
+                "pure_draft_prefix_len": 1,
+                "emb_dim": 64,
+                "corrector": {
+                    "d_model": 64,
+                    "layers": 1,
+                    "heads": 2,
+                    "context_window": 32,
+                    "context_attention": True,
+                },
+            },
+        )
+        plain_draft_hf = SimpleNamespace(
+            num_hidden_layers=2, block_size=8, dflash_config={}
+        )
+        runner_with_corrector = SimpleNamespace(
+            is_draft_worker=False,
+            spec_aux_config=SimpleNamespace(
+                draft_model_config=SimpleNamespace(hf_config=corrector_draft_hf)
+            ),
+        )
+        runner_plain = SimpleNamespace(
+            is_draft_worker=False,
+            spec_aux_config=SimpleNamespace(
+                draft_model_config=SimpleNamespace(hf_config=plain_draft_hf)
+            ),
+        )
+        self.assertTrue(_has_dflash_corrector(runner_with_corrector, "DFLASH"))
+        self.assertFalse(_has_dflash_corrector(runner_plain, "DFLASH"))
+        with self.assertRaisesRegex(ValueError, "corrector ring"):
+            refuse_unsupported_at_install(
+                pool=mha,
+                config=CanaryGateConfig(
+                    backends=("fa4", "fa4"),
+                    speculative_algorithm="DFLASH",
+                    speculative_dflash_draft_kv_ring=False,
+                    has_corrector_ring=_has_dflash_corrector(
+                        runner_with_corrector, "DFLASH"
+                    ),
+                ),
+            )
+        refuse_unsupported_at_install(
+            pool=mha,
+            config=CanaryGateConfig(
+                backends=("fa4", "fa4"),
+                speculative_algorithm="DFLASH",
+                speculative_dflash_draft_kv_ring=False,
+                has_corrector_ring=_has_dflash_corrector(runner_plain, "DFLASH"),
+            ),
+        )
+
+        # EAGLE + compact_verify stays refused.
+        with self.assertRaisesRegex(ValueError, "compact ragged"):
+            refuse_unsupported_at_install(
+                pool=mha,
+                config=CanaryGateConfig(
+                    backends=("fa4", "fa4"),
+                    speculative_algorithm="EAGLE",
+                    compact_verify=True,
+                ),
+            )
+
     def test_child_backend_dequant_workspace_is_refused(self):
         """Child attention backends using FlashInfer dequant scratch are refused."""
         from sglang.srt.kv_canary.gate import _physical_row_refusals

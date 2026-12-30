@@ -309,18 +309,25 @@ class TestFakeTransferStampTorchReference(_FakeTransferStampCases, CustomTestCas
         self.full.labels[cached] = 0x5A
         first_output = 999
         # Check that the runner uses its registered offset.
-        for offset in (0, 1):
-            with self.subTest(offset=offset):
+        for offset, injected in ((0, False), (1, False), (0, True)):
+            with self.subTest(offset=offset, injected=injected):
                 band = self._band(PoolKind.FULL, offset=offset)
                 band.labels[cached] = 0x6B
                 manager = self._manager(band, is_draft=True)
                 draft.draft_model_runners.return_value = [
                     SimpleNamespace(canary_manager=manager)
                 ]
+                if injected:
+                    manager.attach_injected_draft(object())
+                before = slot_counts(manager)
                 DecodeTransferQueue._stamp_canary_labels(
                     queue, req, first_output_id=first_output, committed_prefix=prefix
                 )
 
+                self.assertEqual(
+                    slot_counts(manager),
+                    (before[0], before[1] + 2 * len(self.tokens) - prefix),
+                )
                 self.assertEqual(self._violations(target), [])
                 self.assertEqual(self._violations(manager), [])
                 self.assertTrue(torch.all(self.full.labels[cached] == 0x5A))
