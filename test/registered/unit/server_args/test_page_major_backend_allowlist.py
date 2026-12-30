@@ -36,9 +36,16 @@ from types import SimpleNamespace
 import msgspec
 
 from sglang.srt.arg_groups.kv_cache_hook import (
+    ASYMMETRIC_ROWS,
+    DSA_ROWS,
+    MHA_ROWS,
+    MLA_ROWS,
+    WINDOW_ROWS,
+    _readers,
     handle_page_major_kv_layout,
 )
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.mem_cache.kv.layout.unit import LAYER_MAJOR, TOKEN_MAJOR
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -82,6 +89,7 @@ def _accepts(
         SimpleNamespace(
             attention_arch=AttentionArch.MLA if use_mla else AttentionArch.MHA,
             has_asymmetric_kv=has_asymmetric_kv,
+            is_hybrid_swa=False,
             head_dim=192 if has_asymmetric_kv else 128,
             v_head_dim=128,
             swa_head_dim=128,
@@ -112,6 +120,20 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
     MLA_ONLY_BACKENDS = ("trtllm_mla", "cutedsl_mla", "flashmla")
     # No virtual-to-physical id wiring anywhere: must stay rejected until they get one.
     UNWIRED_BACKENDS = ("aiter",)
+
+    def test_existing_layout_reader_sets(self):
+        mha = {"triton", "fa3", "fa4", "flashinfer", "trtllm_mha"}
+        mla = {"triton", "fa3", "trtllm_mla", "flashinfer", "cutedsl_mla", "flashmla"}
+        for kind, readers in (
+            (MHA_ROWS, mha),
+            (WINDOW_ROWS, mha),
+            (ASYMMETRIC_ROWS, {"triton", "fa3", "fa4"}),
+            (MLA_ROWS, mla),
+        ):
+            self.assertEqual(set(_readers(kind, TOKEN_MAJOR)), readers)
+            self.assertEqual(_readers(kind, LAYER_MAJOR), [])
+        self.assertEqual(set(_readers(DSA_ROWS, LAYER_MAJOR)), mla | {"dsa"})
+        self.assertEqual(_readers(DSA_ROWS, TOKEN_MAJOR), [])
 
     def test_triton_allowed_on_every_arm(self):
         """Triton reads both view families, so it is the one backend neither
