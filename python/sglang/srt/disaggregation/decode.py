@@ -1451,15 +1451,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]
     ) -> Dict[str, List[DecodeRequest]]:
-        """Non-blocking ensure parallel info for each addr; return the ready ones."""
+        """Retry silent peers, but fail only the requests of an incompatible peer."""
         ready: Dict[str, List[DecodeRequest]] = {}
 
         now = time.monotonic()
+        # Throttle retries without retaining addresses of departed peers.
+        self._ensure_last_attempt_time = {
+            addr: last
+            for addr, last in self._ensure_last_attempt_time.items()
+            if now - last < self._ensure_retry_interval
+        }
         for bootstrap_addr, reqs in addr_to_reqs.items():
-            last_attempt = self._ensure_last_attempt_time.get(bootstrap_addr)
             if (
-                last_attempt is not None
-                and now - last_attempt < self._ensure_retry_interval
+                bootstrap_addr in self._ensure_last_attempt_time
                 and not self.kv_manager.has_parallel_info(bootstrap_addr)
             ):
                 continue
@@ -1468,13 +1472,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             try:
                 info_ready = self.kv_manager.try_ensure_parallel_info(bootstrap_addr)
-            except PeerIncompatibilityError as e:
-                logger.error("Incompatible prefill peer %s: %s", bootstrap_addr, e)
+            except PeerIncompatibilityError as refusal:
+                reason = (
+                    f"Prefill server {bootstrap_addr} cannot pair with this "
+                    f"decode server: {refusal}"
+                )
+                logger.error(reason)
                 for decode_req in reqs:
                     decode_req.awaiting_prefill_dp_rank = False
                     if decode_req.kv_receiver is not None:
-                        decode_req.kv_receiver.abort()
-                self._ensure_last_attempt_time.pop(bootstrap_addr, None)
+                        decode_req.kv_receiver.abort(reason)
                 continue
 
             if info_ready:
