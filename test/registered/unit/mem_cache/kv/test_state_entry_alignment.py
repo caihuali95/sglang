@@ -382,6 +382,66 @@ class TestStateEntryAlignment(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "row alignment"):
             spec.part_views(misaligned)
 
+    def test_checkpoint_covers_fused_draft_temporal_rows(self):
+        """The checkpoint must include each lane even when speculation pads slots."""
+        for spec_tokens in (None, 3):
+            with self.subTest(spec_tokens=spec_tokens):
+                self._check_draft_checkpoint(spec_tokens)
+
+    def _check_draft_checkpoint(self, spec_tokens):
+        state = StateGeometry(
+            conv_state_shapes=((3, 8),),
+            conv_dtype=torch.bfloat16,
+            temporal_state_shape=(1, 4, 8),
+            temporal_dtype=torch.float32,
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"mamba": [1, 1]}, geometries={"mamba": state}
+        )
+        plan = plan_kv_storage(
+            kv_layer_decls(
+                full_layer_ids=(0,),
+                full_geometry=MHAGeometry(
+                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+                ),
+                state_layer_ids=(1, 2),
+                state_geometry=state,
+                checkpoint_interval=64,
+            ),
+            page_size=16,
+            fused_draft=placement,
+            speculative_num_draft_tokens=spec_tokens,
+        )
+        spec = plan.sub_pool("mamba").spec
+        arena = arena_of(
+            [plan.owner().spec, spec],
+            total_bytes=4 * spec.entry_bytes() + 64 * plan.owner().spec.entry_bytes(),
+            device="cpu",
+            page_size=16,
+            fused_draft=placement,
+        )
+
+        _, temporal = spec.draft_views(arena)
+        temporal[:, 0].fill_(9)
+        temporal[0, 1].fill_(11)
+        temporal[1, 1].fill_(22)
+        expected = temporal[:, 1].clone()
+        view = StateView(arena=arena, spec=spec, mamba_layer_ids=[1, 2])
+        indices = torch.tensor([1])
+        backup = view.get_cpu_copy(indices)
+        temporal[:, 1].zero_()
+        view.load_cpu_copy(backup, indices)
+        torch.testing.assert_close(temporal[:, 1], expected)
+        self.assertTrue((temporal[:, 0] == 9).all())
+
+        info = view.get_device_pool_infos()[0].buffer_info
+        block = info.extra_checkpoint_buffers[-1]
+        for lane in range(2):
+            row = temporal[lane, 1]
+            offset = row.data_ptr() - block[1].data_ptr()
+            self.assertGreaterEqual(offset, 0)
+            self.assertLessEqual(offset + row.nbytes, block[1].nbytes)
+
 
 if __name__ == "__main__":
     unittest.main()
