@@ -1204,18 +1204,21 @@ class TestTritonAttention(CustomTestCase):
         """
         device = get_device()
         dtype = torch.bfloat16
-        bs, pool, D, max_kv_splits = 8, 8192, 128, 8
+        bs, pool, D = 8, 8192, 128
         rounds = [
             ([600] * bs, 0),
             ([600, 610, 620, 630, 640, 1, 1, 1], 1),  # CUDA-graph padding rows
             ([600] * bs, 0),
             ([1000] + [64] * (bs - 1), 1),
+            ([6144] + [64] * (bs - 1), 1),
             ([700] * bs, 0),
         ]
         for H_Q, H_KV in ((8, 8), (16, 2)):
             backend = TritonAttnBackend.__new__(TritonAttnBackend)
             backend.num_head, backend.num_kv_head = H_Q, H_KV
-            backend.max_kv_splits = max_kv_splits
+            backend.max_kv_splits = 8
+            backend.split_batch_budget = 4 * bs if H_Q > H_KV else 0
+            max_kv_splits = backend._decode_split_bound(bs)
             backend.device_core_count = torch.cuda.get_device_properties(
                 device
             ).multi_processor_count
@@ -1272,6 +1275,7 @@ class TestTritonAttention(CustomTestCase):
                     1.0,
                     enable_lean=False,
                     uneven_batch=uneven_batch,
+                    stop_at_request_splits=max_kv_splits > 8,
                 )
 
             update(rounds[1][0])
@@ -1284,6 +1288,11 @@ class TestTritonAttention(CustomTestCase):
             for lens, uneven in rounds:
                 with self.subTest(H_Q=H_Q, H_KV=H_KV, lens=lens):
                     update(lens)
+                    splits = backend.cuda_graph_num_kv_splits.max().item()
+                    if H_Q > H_KV and max(lens) == 6144:
+                        self.assertGreater(splits, 8)
+                    else:
+                        self.assertLessEqual(splits, 8)
                     graph.replay()
                     ref = torch.empty_like(o)
                     decode(ref, None)

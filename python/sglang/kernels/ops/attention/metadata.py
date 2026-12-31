@@ -82,6 +82,7 @@ def get_num_kv_splits_triton(
     device_core_count,
     MAX_NUM_SEQ: tl.constexpr,
     uneven_batch_ptr=None,
+    EXPAND_SPLITS: tl.constexpr = False,
 ):
     # TODO: this method is tunable, we need more online serving data to tune it
     offs_seq = tl.arange(0, MAX_NUM_SEQ)
@@ -95,6 +96,10 @@ def get_num_kv_splits_triton(
         min_seq_len = max_seq_len
     if uneven_batch_ptr is not None:
         tl.store(uneven_batch_ptr, (min_seq_len < max_seq_len).to(tl.int32))
+    if EXPAND_SPLITS:
+        # Preserve the short-context schedule. The device lengths change
+        # on graph replay even though the launch bound stays fixed.
+        max_kv_splits = tl.minimum(max_kv_splits, tl.maximum(8, max_seq_len // 256))
     max_kv_splits_1 = tl.minimum(tl.cdiv(max_seq_len, min_seq_len), max_kv_splits)
     kv_chunk_size_1 = tl.cdiv(max_seq_len, max_kv_splits_1)
 
