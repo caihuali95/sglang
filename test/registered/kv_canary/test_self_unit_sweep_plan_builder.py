@@ -12,6 +12,7 @@ from sglang.kernels.ops.kv_canary.consts import (
     FailReason,
 )
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
+from sglang.srt.kv_canary.radix_cache_walker import walk_radix_cache_for_canary
 from sglang.srt.kv_canary.storage.api import PoolKind
 from sglang.srt.kv_canary.sweep_plan_builder import build_verify_plan_radix_sweep
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
@@ -20,7 +21,6 @@ from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
     add_unified_child,
     make_band,
-    make_req_to_token_pool,
     make_unified_radix_cache,
     make_unified_radix_chain,
 )
@@ -36,9 +36,8 @@ class TestSelfUnitSweepPlanBuilder(CustomTestCase):
 
     def test_build_verify_plan_radix_sweep(self) -> None:
         cache = make_unified_radix_chain([[100, 101, 102]], device=self.device)
-        cache.req_to_token_pool = make_req_to_token_pool(self.device)
         out = build_verify_plan_radix_sweep(
-            radix_cache=cache,
+            walk_result=walk_radix_cache_for_canary(radix_cache=cache),
             band=make_band(num_slots=1024, device=self.device),
         )
         self.assertEqual(int(out.verify_num_valid.item()), 3)
@@ -53,9 +52,8 @@ class TestSelfUnitSweepPlanBuilder(CustomTestCase):
         """Verify held radix slots are still included in sweep plans."""
         cache = make_unified_radix_cache()
         add_unified_child(cache, [42, 43, 44], lock_ref=1, device=self.device)
-        cache.req_to_token_pool = make_req_to_token_pool(self.device)
         out = build_verify_plan_radix_sweep(
-            radix_cache=cache,
+            walk_result=walk_radix_cache_for_canary(radix_cache=cache),
             band=make_band(num_slots=1024, device=self.device),
         )
         self.assertEqual(out.verify_num_valid.item(), 3)
@@ -64,19 +62,17 @@ class TestSelfUnitSweepPlanBuilder(CustomTestCase):
     def test_truly_free_slot_not_swept(self) -> None:
         """Verify free radix slots are excluded from sweep plans."""
         empty_cache = make_unified_radix_chain([], device=self.device)
-        empty_cache.req_to_token_pool = make_req_to_token_pool(self.device)
         out = build_verify_plan_radix_sweep(
-            radix_cache=empty_cache,
+            walk_result=walk_radix_cache_for_canary(radix_cache=empty_cache),
             band=make_band(num_slots=1024, device=self.device),
         )
         self.assertEqual(int(out.verify_num_valid.item()), 0)
 
     def test_bad_window_slots_are_reported_without_indexing_past_the_table(self):
         cache = make_unified_radix_chain([[1, 2, 999]], device=self.device)
-        cache.req_to_token_pool = make_req_to_token_pool(self.device)
         lut = torch.tensor([0, 1, 999], device=self.device)
         plan = build_verify_plan_radix_sweep(
-            radix_cache=cache,
+            walk_result=walk_radix_cache_for_canary(radix_cache=cache),
             band=make_band(num_slots=8, id_table=lut, device=self.device),
         )
         self.assertEqual(
@@ -86,16 +82,15 @@ class TestSelfUnitSweepPlanBuilder(CustomTestCase):
 
     def test_zero_full_slot_is_unbound(self):
         cache = make_unified_radix_chain([[1, 0, 3]], device=self.device)
-        cache.req_to_token_pool = make_req_to_token_pool(self.device)
         plan = build_verify_plan_radix_sweep(
-            radix_cache=cache, band=make_band(device=self.device)
+            walk_result=walk_radix_cache_for_canary(radix_cache=cache),
+            band=make_band(device=self.device),
         )
         self.assertEqual(plan.verify_slot_indices.tolist(), [1, UNBOUND_ROW, 3])
         self.assertEqual(plan.verify_prev_slot_indices.tolist(), [-1, 1, UNBOUND_ROW])
 
     def _window_sweep(self, mapping, *, evicted=False):
         cache = make_unified_radix_cache((ComponentType.FULL, ComponentType.SWA))
-        cache.req_to_token_pool = make_req_to_token_pool(self.device)
         parent = add_unified_child(cache, [1, 2], swa_value=None if evicted else [5, 6])
         add_unified_child(cache, [3, 4], parent=parent, swa_value=[7, 8])
         band = make_band(
@@ -104,7 +99,12 @@ class TestSelfUnitSweepPlanBuilder(CustomTestCase):
             device=self.device,
             id_table=torch.tensor([0, *mapping], device=self.device),
         )
-        return build_verify_plan_radix_sweep(radix_cache=cache, band=band)
+        return build_verify_plan_radix_sweep(
+            walk_result=walk_radix_cache_for_canary(
+                radix_cache=cache, swa_resident_only=True
+            ),
+            band=band,
+        )
 
     def test_missing_resident_window_rows_are_unbound(self):
         for missing in (1, 2):  # Last parent slot or first child slot.

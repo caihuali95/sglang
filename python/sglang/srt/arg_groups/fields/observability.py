@@ -206,7 +206,7 @@ class Observability(msgspec.Struct):
     kv_canary_real_data: str = "none"
     kv_canary_sweep_interval: A[
         int,
-        "Every N forward steps, sweep cached KV rows held by the unified radix cache (requires --kv-canary and the unified radix cache; 0 disables sweeps).",
+        "Every N forward steps, check one chunk of cached KV rows per band in the unified radix cache (requires --kv-canary and the unified radix cache; 0 disables sweeps).",
     ] = 0
 
     # -------------------------------------------------------------------------

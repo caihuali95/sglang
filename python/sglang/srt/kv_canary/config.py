@@ -60,7 +60,7 @@ class CanaryConfig:
         ring_capacity: Violation ring capacity (rows in ViolationLog.violation_ring). Sized generously;
             overflow only drops detail beyond row N, the monotonic counter still grows.
         sweep_interval: 0 disables sweeps. Every N forward steps, a positive interval
-            checks the rows held by the radix cache after the forward.
+            checks one chunk of cached rows per band after the forward.
         real_kv_hash_mode: RealKvHashMode (NONE / PARTIAL / ALL), defaulting to NONE. Checked on TAIL
             and sweeps (HEAD checks identity without KV byte sources): PARTIAL fingerprints the first
             16 bytes of the first segment of each selected source; ALL fingerprints every byte of the

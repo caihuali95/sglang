@@ -6,16 +6,25 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.kv_canary import endpoint as endpoint_module
+from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
+from sglang.srt.kv_canary.runner import sweep as sweep_module
+from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.kv_canary.storage.api import PoolKind
+from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.fixtures import (
+    add_unified_child,
+    make_band,
     make_forward_batch,
     make_req_to_token_pool,
+    make_unified_radix_cache,
     make_unified_radix_chain,
 )
 from sglang.test.kv_canary.runner_test_base import (
     CanaryManagerTestCase,
     make_config,
     make_manager,
+    make_perturb_config,
 )
 
 register_cuda_ci(est_time=13, stage="extra-a", runner_config="1-gpu-small")
@@ -54,6 +63,95 @@ class TestSelfUnitManagerSweep(CanaryManagerTestCase):
             self.assertEqual(
                 manager._sweep_orchestrator.sweep_passes - before, int(step % 4 == 0)
             )
+
+    @patch.object(sweep_module, "_SWEEP_CHUNK_ROWS", 3)
+    def test_chunks_keep_tree_predecessors_and_restart_after_eviction(self):
+        manager = make_manager(
+            device=self.device,
+            config=make_config(sweep_interval=1),
+            group=make_band(num_slots=16, device=self.device),
+        )
+        cache = make_unified_radix_cache()
+        parent = add_unified_child(cache, [1, 2])
+        add_unified_child(cache, [3, 4, 5], parent=parent)
+        add_unified_child(cache, [6, 7], parent=parent)
+        manager.attach_radix_cache(cache)
+        batch = make_forward_batch(self.device)
+        chunks = []
+
+        def record(**kwargs):
+            if kwargs["context"].kernel_kind.name == "SWEEP_FULL":
+                plan = kwargs["plan"]
+                self.assertLessEqual(plan.verify_slot_indices.numel(), 3)
+                chunks.append(
+                    (
+                        plan.verify_slot_indices.tolist(),
+                        plan.verify_expected_positions.tolist(),
+                        plan.verify_prev_slot_indices.tolist(),
+                    )
+                )
+
+        with patch.object(endpoint_module, "launch_canary_verify_kernel", record):
+            for _ in range(4):
+                _run_one_cycle(manager, batch)
+                self.assertTrue(manager.consume_late_shared_table_read())
+            self.assertEqual(manager._sweep_orchestrator.sweep_passes, 1)
+            parent.children.clear()  # Only two rows remain, before the cursor.
+            _run_one_cycle(manager, batch)
+        self.assertEqual(
+            chunks,
+            [
+                ([1, 2, 3], [0, 1, 2], [-1, 1, 2]),
+                ([4, 5, 6], [3, 4, 2], [3, 4, 2]),
+                ([7], [3], [6]),
+                ([1, 2, 3], [0, 1, 2], [-1, 1, 2]),
+                ([1, 2], [0, 1], [-1, 1]),
+            ],
+        )
+        self.assertEqual(manager._sweep_orchestrator.sweep_passes, 2)
+
+    @patch.object(sweep_module, "_SWEEP_CHUNK_ROWS", 2)
+    def test_shorter_window_still_launches_on_every_due_step(self):
+        cache = make_unified_radix_cache((ComponentType.FULL, ComponentType.SWA))
+        parent = add_unified_child(cache, [1, 2, 3])
+        add_unified_child(cache, [4, 5], parent=parent, swa_value=[6, 7])
+        manager = CanaryManager(
+            config=make_config(sweep_interval=1),
+            perturb_config=make_perturb_config(),
+            bands=(
+                make_band(num_slots=8, device=self.device),
+                make_band(
+                    num_slots=8,
+                    device=self.device,
+                    kind=PoolKind.SWA,
+                    id_table=torch.tensor([0, 0, 0, 0, 6, 7], device=self.device),
+                ),
+            ),
+            device=self.device,
+            req_to_token_pool=make_req_to_token_pool(self.device),
+            launch_capacities=CanaryLaunchCapacities(
+                per_forward_verify_capacity=16,
+                per_forward_write_req_capacity=2,
+                per_forward_write_entry_capacity=8,
+            ),
+        )
+        manager.attach_radix_cache(cache)
+        rows = {"SWEEP_FULL": [], "SWEEP_SWA": []}
+
+        def record(**kwargs):
+            plan = kwargs["plan"]
+            count = plan.verify_num_valid.item()
+            rows[kwargs["context"].kernel_kind.name].append(
+                plan.verify_slot_indices[:count].tolist()
+            )
+
+        with patch.object(endpoint_module, "launch_canary_verify_kernel", record):
+            for _ in range(3):
+                manager._sweep_orchestrator.maybe_run_sweep()
+                manager._outer_step_counter += 1
+        self.assertEqual(rows["SWEEP_FULL"], [[1, 2], [3, 4], [5]])
+        self.assertEqual(rows["SWEEP_SWA"], [[6, 7], [], []])
+        self.assertEqual(manager._sweep_orchestrator.sweep_passes, 1)
 
     def test_sweep_path_launches_sweep_kernels(self) -> None:
         """Verify sweep paths launch sweep verify kernels."""
@@ -108,14 +206,8 @@ class TestSelfUnitManagerSweep(CanaryManagerTestCase):
 
         from sglang.kernels.ops.kv_canary.consts import UNBOUND_ROW
         from sglang.srt.disaggregation import decode as decode_mod
-        from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
+        from sglang.srt.kv_canary.storage.api import CanaryBand
         from sglang.srt.managers.scheduler import Scheduler
-        from sglang.srt.mem_cache.unified_cache.components import ComponentType
-        from sglang.test.kv_canary.fixtures import (
-            add_unified_child,
-            make_band,
-            make_unified_radix_cache,
-        )
 
         device = self.device
         forward_stream = torch.cuda.Stream(device=device)
