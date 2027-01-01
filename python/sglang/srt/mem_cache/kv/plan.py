@@ -61,6 +61,7 @@ from sglang.srt.mem_cache.kv.layout.unit import (
     checked,
     draft_owner,
     identity,
+    l3_backend_refusal,
     place,
     start_aligns,
     token_replicas,
@@ -294,6 +295,12 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
         return f"ul{IDENTITY_VERSION}-" + identity(
             self._cached_layouts(), producer=producer
         )
+
+    def l3_backend_refusal(self, backend: str) -> Optional[str]:
+        """Why L3 storage ``backend`` may not keep this plan's pages, or None:
+        a cached sub-pool laid out layer by layer narrows the backends to the
+        ones qualified for such pages (`l3_backend_refusal`)."""
+        return l3_backend_refusal(backend, layer_major=self.has_layer_major_pages())
 
     def has_layer_major_pages(self) -> bool:
         """Whether a cached sub-pool is laid out layer by layer."""

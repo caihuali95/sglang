@@ -1063,6 +1063,7 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
     192-wide V rows in both sub-pools while the boot solve priced 128."""
 
     def _configurator(self):
+        self.enterContext(published_topology(role="tokenizer", device="cpu"))
         cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
         # The window the runner resolved for its layers.
         cfg.sliding_window_size = 128

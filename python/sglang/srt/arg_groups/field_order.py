@@ -63,6 +63,7 @@ POSITIONAL_FIELD_ORDER = (
     "disable_radix_cache",
     "enable_page_major_kv_layout",
     "enable_unified_memory",
+    "unified_memory_page_layout",
     "disable_chunked_prefix_cache",
     "disable_overlap_schedule",
     "num_continuous_decode_steps",

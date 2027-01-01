@@ -351,12 +351,28 @@ class TestTheConfiguratorsPlan(CustomTestCase):
         setup_allocator_context()
         cfg = make_sizing_configurator(KVCacheConfigurator, context_len=64)
         cfg.page_size = _PAGE
-        for decls, strategy in (
-            (_decls(), LAYER_MAJOR),
-            (_decls(rows=plain, index=()), TOKEN_MAJOR),
+        from types import SimpleNamespace
+
+        from sglang.srt.mem_cache.kv_cache_configurator import configurator
+
+        for decls, mode, strategy in (
+            (_decls(), "auto", LAYER_MAJOR),
+            (_decls(rows=plain, index=()), "auto", TOKEN_MAJOR),
+            (_decls(rows=plain, index=()), "token-major", TOKEN_MAJOR),
+            (_decls(rows=plain, index=()), "layer-major", LAYER_MAJOR),
         ):
             with (
-                self.subTest(strategy=strategy),
+                self.subTest(strategy=strategy, mode=mode),
+                patch.object(
+                    configurator,
+                    "get_memory",
+                    return_value=SimpleNamespace(unified_memory_page_layout=mode),
+                ),
+                patch.object(
+                    configurator,
+                    "get_parallel",
+                    return_value=SimpleNamespace(attn_dcp_size=1),
+                ),
                 patch.object(
                     KVCacheConfigurator, "_kv_layer_decls", return_value=decls
                 ),
