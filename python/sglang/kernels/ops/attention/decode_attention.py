@@ -1100,7 +1100,7 @@ def _fwd_kernel_stage2(
     else:
         kv_splits = tl.load(num_kv_splits + cur_batch)
         SPLIT_END: tl.constexpr = MAX_KV_SPLITS
-    # DYNAMIC_SPLIT_END (deterministic mode): stop at the request's own split count
+    # DYNAMIC_SPLIT_END: stop at the request's own split count
     # instead of walking the empty tail of a large budget. The partials are merged in
     # the same order, but the dynamic bound can move the result a few ULP (above).
     if DYNAMIC_SPLIT_END:
@@ -1476,7 +1476,7 @@ def decode_attention_fwd(
     """``stop_at_request_splits``: the merge walks each request's own split count
     instead of the whole budget. It skips the empty tail of a large budget
     (deterministic mode sizes it by the context length) but can move the result a
-    few ULP (see ``_fwd_kernel_stage2``), so only deterministic mode turns it on.
+    few ULP (see ``_fwd_kernel_stage2``). Used for deterministic and adaptive splits.
 
     lse_out (batch, heads) FP32, if given, receives each query's natural-log LSE.
     gate_sink (gate (batch, heads * dv), sinks (batch, heads)), if given, scales the

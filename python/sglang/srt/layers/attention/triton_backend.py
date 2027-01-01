@@ -437,7 +437,8 @@ class TritonAttnBackend(AttentionBackend):
         # cuda-graph / eager buffer allocators (separate methods) can size them.
         self.lean_block_m = _LEAN_BLOCK_M
         self.static_kv_splits = envs.SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS.get()
-        self.max_kv_splits = get_exec().kernel.triton_attention_num_kv_splits
+        splits = get_exec().kernel.triton_attention_num_kv_splits
+        self.max_kv_splits = 8 if splits is None else splits
         if self.use_mla and not _is_xpu:
             self.max_kv_splits = _mla_decode_kv_splits_cap(
                 self.max_kv_splits,
@@ -481,6 +482,25 @@ class TritonAttnBackend(AttentionBackend):
             self.max_kv_splits = (
                 self.max_kv_len + self.split_tile_size - 1
             ) // self.split_tile_size
+
+        # One stage-1 program per (request, KV head, split). Reuse the
+        # space of a larger batch for more splits when there are few heads.
+        self.split_batch_budget = 0
+        if (
+            _is_cuda
+            and splits is None
+            and not self.static_kv_splits
+            and not self.enable_deterministic
+            and self.split_tile_size is None
+            and not self.use_mla
+            and self.dcp_size == 1
+            and model_runner.spec_algorithm.is_none()
+            and not self.extra_v_head_dims
+            and self.v_head_dim in (64, 128)
+            and 1 < kv_group_num <= 16
+            and model_runner.kv_cache_dtype == torch.bfloat16
+        ):
+            self.split_batch_budget = self.device_core_count // self.num_kv_head
 
         # ROCm Inkling2: cdiv(kv_len, N) decode splits per request
         self.decode_split_min_tokens = 0
@@ -638,6 +658,14 @@ class TritonAttnBackend(AttentionBackend):
             or not model_runner.spec_algorithm.is_none()
         )
 
+    def _decode_split_bound(self, bs: int) -> int:
+        if self.split_batch_budget and bs > 0:
+            if 4 * bs <= self.split_batch_budget:
+                return 32
+            if 2 * bs <= self.split_batch_budget:
+                return 16
+        return self.max_kv_splits
+
     def get_num_kv_splits(
         self,
         num_kv_splits: torch.Tensor,
@@ -688,6 +716,7 @@ class TritonAttnBackend(AttentionBackend):
             )
             return
 
+        split_bound = self._decode_split_bound(num_token)
         get_num_kv_splits_triton[(1,)](
             num_kv_splits,
             seq_lens,
@@ -695,9 +724,10 @@ class TritonAttnBackend(AttentionBackend):
             num_group,
             self.num_head,
             self.num_kv_head,
-            self.max_kv_splits,
+            split_bound,
             self.device_core_count,
             MAX_NUM_SEQ=SCHEDULE_SEQ,
+            EXPAND_SPLITS=split_bound > self.max_kv_splits,
             uneven_batch_ptr=uneven_batch,
         )
 
@@ -1277,21 +1307,22 @@ class TritonAttnBackend(AttentionBackend):
                 # (the draft's own chain, window-clipped).
                 windows = self._spec_step_window_rails(spec_info, {})
 
+            split_bound = self._decode_split_bound(bs)
             attn_logits = torch.empty(
-                (bs, self.num_head, self.max_kv_splits, self.v_head_dim),
+                (bs, self.num_head, split_bound, self.v_head_dim),
                 dtype=torch.float32,
                 device=self.device,
             )
             extra_attn_logits = {
                 width: torch.empty(
-                    (bs, self.num_head, self.max_kv_splits, width),
+                    (bs, self.num_head, split_bound, width),
                     dtype=torch.float32,
                     device=self.device,
                 )
                 for width in self.extra_v_head_dims
             }
             attn_lse = torch.empty(
-                (bs, self.num_head, self.max_kv_splits),
+                (bs, self.num_head, split_bound),
                 dtype=torch.float32,
                 device=self.device,
             )
@@ -1469,6 +1500,10 @@ class TritonAttnBackend(AttentionBackend):
             self.dllm_attention.init_graph_state(max_bs, max_num_tokens)
         # forward_decode's split-KV partials; a backend that never decodes keeps none.
         decode_tokens = max_num_tokens if self.runs_decode else 0
+        if decode_tokens:
+            decode_tokens = max(
+                decode_tokens, min(4 * decode_tokens, self.split_batch_budget)
+            )
         self.cuda_graph_attn_logits = torch.zeros(
             (decode_tokens, self.num_head, self.max_kv_splits, self.v_head_dim),
             dtype=torch.float32,
@@ -1606,9 +1641,18 @@ class TritonAttnBackend(AttentionBackend):
         pre-allocated write-target buffer views, by sub-pool.
         """
         if forward_mode.is_decode_or_idle():
+            logits = self.cuda_graph_attn_logits
+            lse = self.cuda_graph_attn_lse
+            split_bound = self._decode_split_bound(bs)
+            if split_bound > self.max_kv_splits:
+                # Graphs share scratch. Repack a prefix without allocating
+                # max_batch * max_splits partials or changing replay addresses.
+                rows = bs * split_bound // self.max_kv_splits
+                logits = logits[:rows].view(bs, self.num_head, split_bound, -1)
+                lse = lse[:rows].view(bs, self.num_head, split_bound)
             return ForwardMetadata(
-                attn_logits=self.cuda_graph_attn_logits,
-                attn_lse=self.cuda_graph_attn_lse,
+                attn_logits=logits,
+                attn_lse=lse,
                 max_extend_len=None,
                 num_kv_splits=self.cuda_graph_num_kv_splits,
                 kv_indptr=self.kv_indptr[: bs + 1],
@@ -3207,7 +3251,7 @@ class TritonAttnBackend(AttentionBackend):
         )
         attn_lse = self.forward_metadata.attn_lse
         num_kv_splits = self.forward_metadata.num_kv_splits
-        max_kv_splits = self.max_kv_splits
+        max_kv_splits = attn_logits.shape[2]
         if self.decode_split_min_tokens and not enable_lean:
             # Sliding-window layers take the splits of their window lengths. The
             # launch covers this batch's bound; views keep the buffers' strides.
@@ -3279,7 +3323,8 @@ class TritonAttnBackend(AttentionBackend):
             lean_Op=self.forward_metadata.lean_Op,
             lean_locks=self.forward_metadata.lean_locks,
             uneven_batch=self.forward_metadata.uneven_batch,
-            stop_at_request_splits=self.enable_deterministic,
+            stop_at_request_splits=self.enable_deterministic
+            or max_kv_splits > self.max_kv_splits,
             lse_out=lse,
             gate_sink=gate_sink,
         )

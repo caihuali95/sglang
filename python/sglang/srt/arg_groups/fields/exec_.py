@@ -498,9 +498,11 @@ class ExecKernel(msgspec.Struct):
         ),
     ] = None
     triton_attention_num_kv_splits: A[
-        int,
-        "The number of KV splits in flash decoding Triton kernel. Larger value is better in longer context scenarios. The default value is 8.",
-    ] = 8
+        Optional[int],
+        "KV split limit for Triton flash decoding. Defaults to 8, with up to "
+        "32 for long-context CUDA grouped-query attention. Set 8 to disable "
+        "automatic expansion.",
+    ] = None
     triton_attention_split_tile_size: A[
         Optional[int],
         "The size of split KV tile in flash decoding Triton kernel. Used for deterministic inference.",
