@@ -30,7 +30,7 @@ This example disables prefill CUDA graphs to simplify debugging. The canary uses
 | `--kv-canary-real-data none` | Default. Checks labels without hashing KV bytes. |
 | `--kv-canary-real-data partial` | Fingerprints the first 16 bytes of the first segment of each selected source. Later segments are skipped. |
 | `--kv-canary-real-data all` | Fingerprints all bytes in the selected segments. Coverage depends on the pool and layer. |
-| `--kv-canary-sweep-interval N` | Check cached rows on the first eligible forward and every N steps afterward. Zero disables sweeps by default. Any positive interval works with the unified radix cache and an enabled canary. Every 100 steps the watchdog checks for missed sweeps, including a missing cache attachment at the first check. Temporary memory grows with the number of cached slots. |
+| `--kv-canary-sweep-interval N` | Check up to 65,536 cached rows per band after the first eligible forward and every N steps afterward. A larger tree takes several intervals per pass. Zero disables sweeps by default. Any positive interval works with the unified radix cache and an enabled canary. Every 100 steps the watchdog checks for missed sweeps, including a missing cache attachment at the first check. Temporary row buffers are bounded by the chunk size. Each chunk walks from the root. Evictions can move a row behind the cursor until the next pass. |
 
 For ordinary multi-head attention (MHA), fingerprints cover K from the first retained layer of each participating pool. Set `SGLANG_KV_CANARY_ENABLE_MHA_V=1` to include V where supported. Both this setting and the exact token check below default to off.
 

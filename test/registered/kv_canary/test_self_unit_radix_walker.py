@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import unittest
 from array import array
+from unittest.mock import patch
+
+import torch
 
 from sglang.srt.kv_canary.radix_cache_walker import walk_radix_cache_for_canary
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -44,6 +47,26 @@ class TestSelfUnitRadixWalker(CustomTestCase):
         self.assertEqual(result.slot_indices.tolist(), [10, 20, 30])
         self.assertEqual(result.positions.tolist(), [0, 1, 2])
         self.assertEqual(result.prev_slot_indices.tolist(), [-1, 10, 20])
+
+    def test_late_chunk_reads_only_the_slice_and_its_predecessor(self):
+        cache = make_unified_radix_cache()
+        parent = add_unified_child(cache, list(range(1, 101)))
+        add_unified_child(cache, list(range(101, 201)), parent=parent)
+        reads = []
+        tolist = torch.Tensor.tolist
+
+        def record(tensor):
+            reads.append(tensor.numel())
+            return tolist(tensor)
+
+        with patch.object(torch.Tensor, "tolist", record):
+            chunk = walk_radix_cache_for_canary(
+                radix_cache=cache, start_row=150, max_rows=3
+            )
+        self.assertEqual(reads, [4])
+        self.assertEqual(chunk.slot_indices.tolist(), [151, 152, 153])
+        self.assertEqual(chunk.prev_slot_indices.tolist(), [150, 151, 152])
+        self.assertFalse(chunk.reached_end)
 
     def test_unified_walk_unlocked_only_uses_full_lock_ref(self):
         """Verify unified radix walking honors the base component lock reference."""

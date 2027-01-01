@@ -6,28 +6,22 @@ import torch
 
 from sglang.kernels.ops.kv_canary.consts import TOKEN_TO_KV_SLOT_PADDING
 from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.srt.kv_canary.radix_cache_walker import walk_radix_cache_for_canary
 from sglang.srt.kv_canary.storage.api import PoolKind
 
 if TYPE_CHECKING:
     from sglang.srt.kv_canary.storage.api import CanaryBand
-    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
+        RadixCacheWalkResult,
+    )
 
 
 def build_verify_plan_radix_sweep(
     *,
-    radix_cache: BasePrefixCache,
+    walk_result: RadixCacheWalkResult,
     band: CanaryBand,
-    unlocked_only: bool = False,
 ) -> VerifyPlan:
-    """Verify every resident slot and its predecessor in the same band."""
-    device = radix_cache.req_to_token_pool.req_to_token.device
-
-    walk_result = walk_radix_cache_for_canary(
-        radix_cache=radix_cache,
-        unlocked_only=unlocked_only,
-        swa_resident_only=band.kind is PoolKind.SWA,
-    )
+    """Resolve one chunk of resident slots and their true tree predecessors."""
+    device = band.labels.device
     slot_indices = walk_result.slot_indices.to(device)
     positions = walk_result.positions.to(device)
     prev_slot_indices = walk_result.prev_slot_indices.to(device)

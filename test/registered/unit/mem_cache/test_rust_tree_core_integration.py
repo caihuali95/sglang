@@ -1861,6 +1861,12 @@ def test_walk_for_kv_canary_emits_chained_rows():
     core = _tree_core()
     _insert(core, [1, 2, 3], [10, 11, 12])
     _insert(core, [1, 2, 3, 4, 5], [10, 11, 12, 13, 14])
+    first = core.walk_for_kv_canary(False, False, start_row=0, max_rows=3)
+    last = core.walk_for_kv_canary(False, False, start_row=3, max_rows=3)
+    assert not first.reached_end and last.reached_end
+    assert first.slot_indices.tolist() == [10, 11, 12]
+    assert last.slot_indices.tolist() == [13, 14]
+    assert last.prev_slot_indices.tolist() == [12, 13]
     assert _canary_rows(core) == [
         (10, 0, -1),
         (11, 1, 10),

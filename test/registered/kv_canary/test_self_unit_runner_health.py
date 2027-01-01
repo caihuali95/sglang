@@ -195,6 +195,7 @@ class TestKernelRunCounterDeltaCheck(CustomTestCase):
                     counters[CanaryLaunchTag.SWEEP_FULL.value] += 1
 
             with (
+                patch.object(sweep_module, "walk_radix_cache_for_canary"),
                 patch.object(sweep_module, "build_verify_plan_radix_sweep"),
                 patch.object(sweep_module, "launch_endpoints_sweep", launch),
             ):
