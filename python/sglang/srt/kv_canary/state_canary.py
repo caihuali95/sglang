@@ -42,6 +42,7 @@ from sglang.kernels.ops.kv_canary.state import (
     compute_state_prefix_tag,
     launch_state_canary_derive_tags_from_labels_kernel,
     launch_state_canary_prepare_forward_kernel,
+    launch_state_canary_prepare_graph_decode_kernel,
     launch_state_canary_seal_kernel,
     launch_state_canary_verify_kernel,
 )
@@ -896,6 +897,39 @@ class StateCanaryManager:
             self._sync_slot_done[:need],
         )
 
+    def configure_graph_decode_buffers(
+        self, *, max_bs: int, max_req_pool_rows: int
+    ) -> None:
+        """Pre-size capture-stable working, scratch, and per-req domain tables
+        before any decode CUDA graph is captured."""
+        if self._graph_buffers_frozen:
+            return
+        target_bs = max(self._stage_cap, int(max_bs))
+        if target_bs > self._stage_cap:
+            self._alloc_stage_buffers(target_bs)
+        needed_scratch = max(1, target_bs * self._entry_table.num_digest_chunks)
+        if int(self._async_entry_scratch.numel()) < needed_scratch:
+            self._async_entry_scratch = torch.empty(
+                (needed_scratch,), dtype=torch.int64, device=self.device
+            )
+        rows = max(2, int(max_req_pool_rows))
+        if (
+            self._req_domain_table is None
+            or int(self._req_domain_table.shape[0]) < rows
+        ):
+            self._req_domain_table = torch.full(
+                (rows,),
+                _DEFAULT_SHARING_DOMAIN_HASH,
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self._req_unverif_table = torch.zeros(
+                (rows,), dtype=torch.uint8, device=self.device
+            )
+            self._host_req_domains = [_DEFAULT_SHARING_DOMAIN_HASH] * rows
+            self._host_req_unverifs = [0] * rows
+            self._non_default_req_slots.clear()
+
     def _ensure_stage_cap(self, bs: int) -> None:
         if bs > self._stage_cap:
             if self._graph_buffers_frozen:
@@ -1037,6 +1071,435 @@ class StateCanaryManager:
     def mark_init_finished(self) -> None:
         self._init_finished = True
         self._enable_graph_state_canary.fill_(1)
+
+    def graph_decode_refusal(self, *, bs: int, req_to_token_pool) -> Optional[str]:
+        """Check capture-stable buffers without changing the current graph."""
+        if not 0 < bs <= self._stage_cap:
+            return f"state batch {bs} exceeds staging capacity {self._stage_cap}"
+        if self._async_entry_scratch.numel() < bs * self._entry_table.num_digest_chunks:
+            return "state digest scratch is too small"
+        # Row zero is reserved. Pool.size excludes it.
+        rows = req_to_token_pool.req_to_token.shape[0]
+        for name, table in (
+            (
+                "state mapping",
+                getattr(req_to_token_pool, "req_index_to_mamba_index_mapping", None),
+            ),
+            ("state domains", self._req_domain_table),
+            ("state unverifiable flags", self._req_unverif_table),
+            ("host state domains", self._host_req_domains),
+            ("host state unverifiable flags", self._host_req_unverifs),
+        ):
+            if table is None or len(table) < rows:
+                return f"{name} require {rows} request rows"
+        return None
+
+    def set_graph_capture_active(self, active: bool) -> None:
+        # Graphs retain the pointer. Warmup can use nonzero, live request rows.
+        self._enable_graph_state_canary.fill_(int(self._init_finished and not active))
+        self._graph_replay_pending = None
+
+    def supports_graph_decode(
+        self,
+        *,
+        bs: int,
+        req_to_token_pool,
+        full_band_labels: Optional[torch.Tensor],
+    ) -> bool:
+        return (
+            self.device.type == "cuda"
+            and full_band_labels is not None
+            and getattr(req_to_token_pool, "req_to_token", None) is not None
+            and self.graph_decode_refusal(bs=bs, req_to_token_pool=req_to_token_pool)
+            is None
+        )
+
+    def prepare_graph_decode_in_graph(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        req_to_token_pool,
+        runner_ids=None,
+        full_band_labels: torch.Tensor,
+    ) -> None:
+        """Graph-capturable decode preparation ahead of shared_read_done."""
+        bs = int(forward_batch.batch_size)
+        if bs <= 0:
+            return
+        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            self._graph_buffers_frozen = True
+        state_id_v2p = None
+        if runner_ids is not None and hasattr(req_to_token_pool, "state_sub_pool"):
+            sp = runner_ids.state_ids(req_to_token_pool.state_sub_pool)
+            state_id_v2p = getattr(sp, "read_v2p", None)
+        assert self._req_domain_table is not None
+        assert self._req_unverif_table is not None
+        launch_state_canary_prepare_graph_decode_kernel(
+            req_pool_indices=forward_batch.req_pool_indices[:bs],
+            req_to_mamba=req_to_token_pool.req_index_to_mamba_index_mapping,
+            state_id_v2p=state_id_v2p,
+            req_to_token=req_to_token_pool.req_to_token,
+            seq_lens=forward_batch.seq_lens[:bs],
+            out_cache_loc=forward_batch.out_cache_loc,
+            input_ids=forward_batch.input_ids,
+            positions=forward_batch.positions,
+            canary_buf=full_band_labels,
+            req_domain_table=self._req_domain_table,
+            req_unverif_table=self._req_unverif_table,
+            enable_flag=self._enable_graph_state_canary,
+            role_hash=self.role_hash,
+            out_req_indices=self._work_req_indices[:bs],
+            out_phys_slots=self._work_phys_slots[:bs],
+            out_pre_tags=self._work_pre_tags[:bs],
+            out_post_tags=self._work_post_tags[:bs],
+            out_post_kv_slots=self._work_post_kv_slots[:bs],
+            out_seq_lens=self._work_seq_lens[:bs],
+            out_domain_hashes=self._dev_stage[0, :bs],
+            out_active_mask=self._work_active_mask[:bs],
+        )
+
+    def verify_graph_decode_in_graph(self, bs: int) -> None:
+        """Graph-capturable read-only state verification before model.forward."""
+        if bs <= 0:
+            return
+        src_idx = STATE_SOURCE_INDEX[normalize_state_source("decode_pre_forward")]
+        use_ring = self._violation_log is not None
+        launch_state_canary_verify_kernel(
+            records=self.records,
+            slots=self._work_phys_slots[:bs],
+            expected_prefix_tags=self._work_pre_tags[:bs],
+            entry_table=self._entry_table,
+            shard_layout_hash=self.shard_layout_hash,
+            violation_ring=(self._violation_log.violation_ring if use_ring else None),
+            violation_write_index=(
+                self._violation_log.violation_write_index if use_ring else None
+            ),
+            verified_counter=self._verified_counter,
+            kernel_run_counter=self._kernel_run_counter,
+            async_outcomes_row=self._async_outcomes[src_idx],
+            kernel_kind=CanaryLaunchTag.STATE_VERIFY,
+            entry_digests_scratch=self._async_entry_scratch[
+                : bs * self._entry_table.num_digest_chunks
+            ],
+            slot_done=self._graph_slot_done[0, :bs],
+        )
+
+    def seal_graph_decode_in_graph(
+        self, bs: int, *, full_band_labels: torch.Tensor
+    ) -> None:
+        """Graph-capturable post-forward state sealing using precomputed post-tags."""
+        if bs <= 0:
+            return
+        launch_state_canary_seal_kernel(
+            records=self.records,
+            slots=self._work_phys_slots[:bs],
+            expected_prefix_tags=self._work_post_tags[:bs],
+            entry_table=self._entry_table,
+            shard_layout_hash=self.shard_layout_hash,
+            violation_ring=(
+                self._violation_log.violation_ring
+                if self._violation_log is not None
+                else None
+            ),
+            violation_write_index=(
+                self._violation_log.violation_write_index
+                if self._violation_log is not None
+                else None
+            ),
+            sealed_counter=self._sealed_counter,
+            entry_digests_scratch=self._async_entry_scratch[
+                : bs * self._entry_table.num_digest_chunks
+            ],
+            slot_done=self._graph_slot_done[1, :bs],
+        )
+
+    def _sync_graph_req_domains(
+        self, forward_batch: ForwardBatch, info: StateCanaryBatchInfo, bs: int
+    ) -> None:
+        assert self._req_domain_table is not None
+        assert self._req_unverif_table is not None
+        num_rows = int(self._req_domain_table.shape[0])
+        rpis = info.req_pool_indices_list
+        if rpis is None or len(rpis) < bs or any(r is None for r in rpis[:bs]):
+            rpis_resolved = [
+                int(x)
+                for x in forward_batch.req_pool_indices[:bs].detach().cpu().tolist()
+            ]
+        else:
+            rpis_resolved = [int(x) for x in rpis[:bs]]
+        doms = (
+            info.domain_hashes_list[:bs]
+            if info.domain_hashes_list is not None
+            else info.domain_hashes_cpu[:bs].tolist()
+        )
+        unvs = (
+            info.unverifiable_list[:bs]
+            if info.unverifiable_list is not None
+            else info.unverifiable_mask_cpu[:bs].tolist()
+        )
+        upd_slots: list[int] = []
+        upd_doms: list[int] = []
+        upd_unvs: list[int] = []
+        host_doms = self._host_req_domains
+        host_unvs = self._host_req_unverifs
+        for rpi, dom, unv in zip(rpis_resolved, doms, unvs, strict=True):
+            if rpi <= 0 or rpi >= num_rows:
+                continue
+            dom_i = int(dom)
+            unv_i = 1 if unv else 0
+            # Diff-cached: only write GPU when this req_pool_idx's domain or
+            # unverifiable flag actually changed since last sync (zero H2D on
+            # steady-state decode even for LoRA/multimodal requests!).
+            if host_doms[rpi] == dom_i and host_unvs[rpi] == unv_i:
+                continue
+            host_doms[rpi] = dom_i
+            host_unvs[rpi] = unv_i
+            upd_slots.append(rpi)
+            upd_doms.append(dom_i)
+            upd_unvs.append(unv_i)
+            if dom_i != _DEFAULT_SHARING_DOMAIN_HASH or unv_i != 0:
+                self._non_default_req_slots.add(rpi)
+            else:
+                self._non_default_req_slots.discard(rpi)
+        if upd_slots:
+            n_upd = len(upd_slots)
+            if n_upd <= self._stage_cap:
+                ring_slot = self._acquire_stage()
+                pnp = self._pinned_ring_np[ring_slot]
+                pnp[0, :n_upd] = upd_slots
+                pnp[1, :n_upd] = upd_doms
+                pnp[2, :n_upd] = upd_unvs
+                self._copy_stage(
+                    ring_slot,
+                    self._dev_stage[:3, :n_upd],
+                    self._pinned_ring[ring_slot, :3, :n_upd],
+                )
+                idx_t = self._dev_stage[0, :n_upd]
+                self._req_domain_table.index_copy_(0, idx_t, self._dev_stage[1, :n_upd])
+                self._req_unverif_table.index_copy_(
+                    0, idx_t, self._dev_stage[2, :n_upd].to(torch.uint8)
+                )
+            else:
+                idx_t = torch.tensor(upd_slots, dtype=torch.int64, device=self.device)
+                self._req_domain_table.index_copy_(
+                    0,
+                    idx_t,
+                    torch.tensor(upd_doms, dtype=torch.int64, device=self.device),
+                )
+                self._req_unverif_table.index_copy_(
+                    0,
+                    idx_t,
+                    torch.tensor(upd_unvs, dtype=torch.uint8, device=self.device),
+                )
+
+    def prepare_before_graph_decode_replay(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        req_to_token_pool,
+        runner_ids=None,
+        full_band_labels: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Ultra-lightweight host hook before replaying a decode CUDA graph that
+        already captured state-canary prepare, verify, and working-slot seal."""
+        self._prepared_forward = None
+        self._last_sealed_working_slots = None
+        self._last_sealed_req_indices = None
+        self._last_sealed_raw = None
+        self._graph_replay_pending = None
+        if (
+            not self._init_finished
+            or forward_batch.forward_mode.is_idle()
+            or not forward_batch.forward_mode.is_decode()
+        ):
+            return
+        info: Optional[StateCanaryBatchInfo] = getattr(
+            forward_batch, "state_canary_batch_info", None
+        )
+        if info is None or info.batch_size <= 0:
+            return
+        bs = min(int(forward_batch.batch_size), info.batch_size)
+        if bs <= 0:
+            return
+        if (
+            self._non_default_req_slots
+            or info.has_unverifiable
+            or info.all_default_domain is not True
+        ):
+            self._sync_graph_req_domains(forward_batch, info, bs)
+
+        track_indices = getattr(forward_batch, "mamba_track_indices", None)
+        track_mask = getattr(forward_batch, "mamba_track_mask", None)
+        has_any_track = (
+            track_mask is not None
+            and track_indices is not None
+            and (info.has_any_track is not False)
+        )
+        if not has_any_track:
+            self._graph_replay_pending = (
+                id(forward_batch),
+                bs,
+                None,
+                None,
+                None,
+                None,
+                None,
+                False,
+                False,
+            )
+            return
+
+        # Rare decode boundary step writing a ping-pong track checkpoint:
+        # snapshot track slot & boundary KV slot before graph replay.
+        req_indices = self._owned_int64(forward_batch.req_pool_indices[:bs])
+        full_slice = bs == info.batch_size
+        has_unverif = (
+            info.has_unverifiable
+            if full_slice and info.has_unverifiable is not None
+            else bool(info.unverifiable_mask_cpu[:bs].any().item())
+        )
+        if has_unverif:
+            unverif = info.unverifiable_mask_cpu[:bs].to(
+                device=self.device, non_blocking=True
+            )
+            active_req = (req_indices > 0) & (~unverif)
+        else:
+            active_req = req_indices > 0
+        track_phys = self._owned_int64(
+            self._physical_state_slots(
+                track_indices[:bs],
+                req_to_token_pool=req_to_token_pool,
+                runner_ids=runner_ids,
+            )
+        )
+        if info.track_tags_cpu is None:
+            cpu_missing_track = True
+        elif full_slice and info.has_missing_track is not None:
+            cpu_missing_track = info.has_missing_track
+        else:
+            cpu_missing_track = bool(
+                ((info.track_tags_cpu[:bs] == 0) & (~info.unverifiable_mask_cpu[:bs]))
+                .any()
+                .item()
+            )
+        seq_lens = (
+            forward_batch.seq_lens[:bs].to(torch.int64) if cpu_missing_track else None
+        )
+        domain_dev = (
+            info.domain_hashes_cpu[:bs].to(device=self.device, non_blocking=True)
+            if cpu_missing_track and full_band_labels is not None
+            else None
+        )
+        track_kv_slots = (
+            self._snapshot_post_kv_slots(
+                forward_batch,
+                bs=bs,
+                req_indices=req_indices,
+                seq_lens=seq_lens,
+                active_mask=active_req
+                & track_mask[:bs].to(torch.bool)
+                & (seq_lens > 0),
+                req_to_token_pool=req_to_token_pool,
+            )
+            if cpu_missing_track
+            and full_band_labels is not None
+            and seq_lens is not None
+            else None
+        )
+        self._graph_replay_pending = (
+            id(forward_batch),
+            bs,
+            active_req,
+            track_phys,
+            track_kv_slots,
+            domain_dev,
+            seq_lens,
+            cpu_missing_track,
+            True,
+        )
+
+    def has_pending_graph_decode_replay(self, forward_batch: ForwardBatch) -> bool:
+        return self._graph_replay_pending is not None and self._graph_replay_pending[
+            0
+        ] == id(forward_batch)
+
+    def complete_after_graph_decode_replay(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        full_band_labels: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Accounting + optional ping-pong track seal after decode graph replay."""
+        pending = self._graph_replay_pending
+        self._graph_replay_pending = None
+        self._last_sealed_working_slots = None
+        self._last_sealed_req_indices = None
+        self._last_sealed_raw = None
+        if pending is None or pending[0] != id(forward_batch):
+            return
+        (
+            _bid,
+            bs,
+            active_req,
+            track_phys,
+            track_kv_slots,
+            domain_dev,
+            seq_lens,
+            cpu_missing_track,
+            has_any_track,
+        ) = pending
+        self.submitted_verifies_by_source["decode_pre_forward"] += bs
+        self.submitted_seals_by_source["forward_working"] += bs
+        if self._metrics_sink is not None:
+            self._metrics_sink.record_state_check(
+                source="decode_pre_forward", kind="submitted", count=bs
+            )
+            self._metrics_sink.record_state_check(
+                source="forward_working", kind="submitted", count=bs
+            )
+        self._last_sealed_raw = (
+            self._work_phys_slots[:bs],
+            self._work_req_indices[:bs],
+            self._work_post_tags[:bs],
+        )
+        if not has_any_track or track_phys is None or active_req is None:
+            return
+        info: Optional[StateCanaryBatchInfo] = getattr(
+            forward_batch, "state_canary_batch_info", None
+        )
+        track_mask = getattr(forward_batch, "mamba_track_mask", None)
+        if info is None or track_mask is None:
+            return
+        mask_bs = track_mask[:bs].to(torch.bool) & active_req
+        if info.track_tags_cpu is not None:
+            track_tags = info.track_tags_cpu[:bs].to(
+                device=self.device, non_blocking=True
+            )
+        else:
+            track_tags = torch.zeros(bs, dtype=torch.int64, device=self.device)
+        if cpu_missing_track:
+            if seq_lens is None:
+                seq_lens = forward_batch.seq_lens[:bs].to(torch.int64)
+            need_gpu_track = (track_tags == 0) & mask_bs & (seq_lens > 0)
+            if track_kv_slots is not None and full_band_labels is not None:
+                if domain_dev is None:
+                    domain_dev = info.domain_hashes_cpu[:bs].to(
+                        device=self.device, non_blocking=True
+                    )
+                gpu_track_tags = self._derive_tags_from_slots(
+                    kv_slots=track_kv_slots,
+                    boundary_lens=seq_lens,
+                    domain_hashes=domain_dev,
+                    active_mask=need_gpu_track,
+                    full_band_labels=full_band_labels,
+                )
+                track_tags = torch.where(need_gpu_track, gpu_track_tags, track_tags)
+            else:
+                track_tags = torch.where(
+                    need_gpu_track, STATE_TAG_MISSING_EVIDENCE, track_tags
+                )
+        track_tags = torch.where(mask_bs, track_tags, 0)
+        self.seal_slots(track_phys, track_tags, source="forward_track")
 
     @property
     def init_finished(self) -> bool:

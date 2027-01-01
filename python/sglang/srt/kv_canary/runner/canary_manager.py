@@ -95,10 +95,14 @@ class CanaryManager:
         self._active_single_forward_manager_index: Optional[int] = None
         self._model_forward_bracket_depth: int = 0
         self._state_canary: Optional[StateCanaryManager] = None
+        self._active_capture_decode_state_bs: int = 0
+        self._graph_decode_state_captured: bool = False
+        self._graph_decode_state_missed_any: bool = False
         self._runner_ids = None
         self._decode_prefix_reuse_tokens: int = 0
         self._decode_prefix_reuse_reqs: int = 0
         self._runner_label: str = runner_label
+        self._is_eagle_draft_decode = is_eagle_draft_decode
         self._metrics_sink: Optional[CanaryMetricsSink] = None
 
         self._bands: tuple[CanaryBand, ...] = tuple(bands)
@@ -290,6 +294,10 @@ class CanaryManager:
     ) -> None:
         self._state_canary = state_canary
         self._runner_ids = runner_ids
+        state_canary.configure_graph_decode_buffers(
+            max_bs=max(64, self._launch_capacities.per_forward_write_req_capacity),
+            max_req_pool_rows=int(self._req_to_token_pool.req_to_token.shape[0]),
+        )
         if self._metrics_sink is not None:
             state_canary.attach_metrics_sink(self._metrics_sink)
         self._perturb_manager.attach_state_canary(state_canary)
@@ -299,15 +307,35 @@ class CanaryManager:
             return None
         return self._bands[self._full_band_index].labels
 
+    @property
+    def graph_decode_state_captured(self) -> bool:
+        return (
+            self._graph_decode_state_captured
+            and not self._graph_decode_state_missed_any
+        )
+
     def verify_state_before_forward(
         self,
         forward_batch: ForwardBatch,
         *,
         runner_ids=None,
+        replays_decode_graph: bool = False,
     ) -> None:
         if self._state_canary is None:
             return
         use_runner_ids = runner_ids if runner_ids is not None else self._runner_ids
+        if (
+            replays_decode_graph
+            and self.graph_decode_state_captured
+            and forward_batch.forward_mode.is_decode()
+        ):
+            self._state_canary.prepare_before_graph_decode_replay(
+                forward_batch,
+                req_to_token_pool=self._req_to_token_pool,
+                runner_ids=use_runner_ids,
+                full_band_labels=self._full_band_labels(),
+            )
+            return
         self._state_canary.verify_before_forward(
             forward_batch,
             req_to_token_pool=self._req_to_token_pool,
@@ -319,6 +347,12 @@ class CanaryManager:
         self, forward_batch: ForwardBatch, *, runner_ids=None
     ) -> None:
         if self._state_canary is None:
+            return
+        if self._state_canary.has_pending_graph_decode_replay(forward_batch):
+            self._state_canary.complete_after_graph_decode_replay(
+                forward_batch,
+                full_band_labels=self._full_band_labels(),
+            )
             return
         self._state_canary.seal_after_forward(
             forward_batch,
@@ -401,6 +435,7 @@ class CanaryManager:
                 f"{self._active_single_forward_manager_index}; nested or mismatched bracket"
             )
             self._active_single_forward_manager_index = None
+            self._active_capture_decode_state_bs = 0
 
     @contextlib.contextmanager
     def model_forward_bracket_scope(self) -> Iterator[bool]:
@@ -420,6 +455,28 @@ class CanaryManager:
 
     def snapshot(self, forward_batch: ForwardBatch) -> None:
         self._active_single_forward_manager().snapshot(forward_batch)
+        bs = int(forward_batch.batch_size)
+        if (
+            self._state_canary is not None
+            and not self._is_eagle_draft_decode
+            and forward_batch.forward_mode.is_decode()
+            and self._state_canary.supports_graph_decode(
+                bs=bs,
+                req_to_token_pool=self._req_to_token_pool,
+                full_band_labels=self._full_band_labels(),
+            )
+        ):
+            self._active_capture_decode_state_bs = bs
+        else:
+            self._active_capture_decode_state_bs = 0
+            if (
+                self._state_canary is not None
+                and not self._is_eagle_draft_decode
+                and forward_batch.forward_mode.is_decode()
+                and self._state_canary.device.type == "cuda"
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                self._graph_decode_state_missed_any = True
 
     def resolve(self, forward_batch: ForwardBatch, backend=None) -> None:
         """Borrow final attention rows and save the current write destinations.
@@ -428,6 +485,15 @@ class CanaryManager:
         Both canary passes retain the same rows through the end of the forward.
         """
         self._active_single_forward_manager().resolve(forward_batch, backend)
+        if self._active_capture_decode_state_bs > 0 and self._state_canary is not None:
+            full_labels = self._full_band_labels()
+            assert full_labels is not None
+            self._state_canary.prepare_graph_decode_in_graph(
+                forward_batch,
+                req_to_token_pool=self._req_to_token_pool,
+                runner_ids=self._runner_ids,
+                full_band_labels=full_labels,
+            )
 
     @property
     def reads_shared_tables_after_forward(self) -> bool:
@@ -448,9 +514,14 @@ class CanaryManager:
     def pre_ops_maybe_inside_graph(
         self, forward_batch: ForwardBatch
     ) -> PreparedForward:
-        return self._active_single_forward_manager().pre_ops_maybe_inside_graph(
+        res = self._active_single_forward_manager().pre_ops_maybe_inside_graph(
             forward_batch
         )
+        if self._active_capture_decode_state_bs > 0 and self._state_canary is not None:
+            self._state_canary.verify_graph_decode_in_graph(
+                self._active_capture_decode_state_bs
+            )
+        return res
 
     def _active_single_forward_manager(self) -> SingleForwardManager:
         assert self._active_single_forward_manager_index is not None, (
@@ -467,6 +538,19 @@ class CanaryManager:
         self._active_single_forward_manager().post_ops_maybe_inside_graph(
             forward_batch, pre_ops_output
         )
+        if self._active_capture_decode_state_bs > 0 and self._state_canary is not None:
+            bs = self._active_capture_decode_state_bs
+            self._active_capture_decode_state_bs = 0
+            full_labels = self._full_band_labels()
+            assert full_labels is not None
+            self._state_canary.seal_graph_decode_in_graph(
+                bs, full_band_labels=full_labels
+            )
+            if (
+                self._state_canary.device.type == "cuda"
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                self._graph_decode_state_captured = True
 
     @contextlib.contextmanager
     def with_ops_outside_graph(
@@ -500,6 +584,7 @@ class CanaryManager:
                 reporter.report_after_forward(sample)
         except BaseException:
             self._failed = True
+            self._active_capture_decode_state_bs = 0
             self._outer_step_counter = step_before
             for idx in single_forward_indices:
                 sfm = self._single_forward_managers[idx]
@@ -691,6 +776,19 @@ class CanaryManager:
                 f"kv-canary: decode CUDA graph needs {max_bs * width} tokens "
                 f"({max_bs} * {width}), exceeding per-forward entry capacity {entry_cap}"
             )
+        state = self._state_canary
+        if (
+            state is not None
+            and state.device.type == "cuda"
+            and not self._is_eagle_draft_decode
+            and self._full_band_labels() is not None
+            and width == 1
+        ):
+            reason = state.graph_decode_refusal(
+                bs=max_bs, req_to_token_pool=self._req_to_token_pool
+            )
+            if reason:
+                return f"kv-canary: decode CUDA graph {reason}"
         return None
 
     @contextlib.contextmanager
@@ -709,9 +807,31 @@ class CanaryManager:
         for single_forward_manager in self._single_forward_managers:
             single_forward_manager.phase_checker.disable_assert()
         self._device_state.enable_chain_position_assert.fill_(0)
+        # One generation spans all capture buckets. Do not reset until after
+        # the coordinated preflight and the drain have both succeeded.
+        self._active_capture_decode_state_bs = 0
+        self._graph_decode_state_captured = False
+        self._graph_decode_state_missed_any = False
+        state = self._state_canary
         try:
+            if state is not None:
+                state.set_graph_capture_active(True)
             yield
+            if (
+                self._graph_decode_state_captured
+                and self._graph_decode_state_missed_any
+            ):
+                raise RuntimeError(
+                    "kv-canary: inconsistent state capture across decode buckets"
+                )
+        except BaseException:
+            self._graph_decode_state_captured = False
+            self._failed = True
+            raise
         finally:
+            self._active_capture_decode_state_bs = 0
+            if state is not None:
+                state.set_graph_capture_active(False)
             for single_forward_manager in self._single_forward_managers:
                 single_forward_manager.abort_forward()
                 if was_init_finished:

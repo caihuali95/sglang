@@ -463,6 +463,344 @@ class TestHotPathOptimizations(CustomTestCase):
         handler.drain(post)
         self.assertEqual(seen, [7, 42])
 
+    def test_in_graph_decode_state_canary_capture_replay_and_fault_detection(
+        self,
+    ) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA graph capture requires CUDA")
+        from types import SimpleNamespace as NS
+
+        from sglang.kernels.ops.kv_canary.consts import (
+            CANARY_FIELDS_PER_SLOT,
+            VIOLATION_FIELDS,
+            canary_chain_extend_hash,
+            canary_chain_initial_hash,
+            to_signed_int64,
+        )
+        from sglang.kernels.ops.kv_canary.label_rows import (
+            LABEL_BYTES as CANARY_SLOT_BYTES,
+        )
+        from sglang.kernels.ops.kv_canary.state import (
+            StateEntryDescriptor,
+            compute_state_entry_meta_hash,
+        )
+        from sglang.srt.kv_canary.config import CanaryMode
+        from sglang.srt.kv_canary.state import ViolationLog
+        from sglang.srt.kv_canary.state_canary import (
+            STATE_ROLE_MAMBA_SLOT,
+            StateCanaryManager,
+            build_state_shard_layout,
+            compute_sharing_domain_hash,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        device = torch.device("cuda")
+        num_slots = 16
+        records = torch.zeros((num_slots, 2), dtype=torch.int64, device=device)
+        conv = torch.randn((num_slots, 4, 16), dtype=torch.bfloat16, device=device)
+        ssm = torch.randn((num_slots, 8, 16), dtype=torch.float32, device=device)
+        entries = (
+            StateEntryDescriptor(
+                role="conv",
+                stream_idx=0,
+                layer_id=0,
+                tensor=conv,
+                slice_axis=0,
+                conv_shard_groups=None,
+                meta_hash=compute_state_entry_meta_hash(
+                    role="conv",
+                    stream_idx=0,
+                    layer_id=0,
+                    shape_per_slot=(4, 16),
+                    dtype_str=str(conv.dtype),
+                    slice_axis=0,
+                    conv_shard_groups=None,
+                ),
+            ),
+            StateEntryDescriptor(
+                role="ssm",
+                stream_idx=0,
+                layer_id=0,
+                tensor=ssm,
+                slice_axis=0,
+                conv_shard_groups=None,
+                meta_hash=compute_state_entry_meta_hash(
+                    role="ssm",
+                    stream_idx=0,
+                    layer_id=0,
+                    shape_per_slot=(8, 16),
+                    dtype_str=str(ssm.dtype),
+                    slice_axis=0,
+                    conv_shard_groups=None,
+                ),
+            ),
+        )
+        v_ring = torch.zeros((16, VIOLATION_FIELDS), dtype=torch.int64, device=device)
+        v_idx = torch.zeros((1,), dtype=torch.int32, device=device)
+        v_cnt = torch.zeros((1,), dtype=torch.int64, device=device)
+        k_cnt = torch.zeros((1,), dtype=torch.int64, device=device)
+        mgr = StateCanaryManager(
+            records=records,
+            entries=entries,
+            shard_layout=build_state_shard_layout(
+                entries,
+                role=STATE_ROLE_MAMBA_SLOT,
+                attn_tp_size=1,
+                attn_tp_rank=0,
+                pp_size=1,
+                pp_rank=0,
+            ),
+            mode=CanaryMode.RAISE,
+            violation_log=ViolationLog(
+                violation_ring=v_ring, violation_write_index=v_idx
+            ),
+            verified_counter=v_cnt,
+            kernel_run_counter=k_cnt,
+        )
+        owner, _, pool = _make_manager(device=device)
+        owner.attach_state_canary(mgr)
+
+        # Build static KV label rows + req_to_token + req_to_mamba buffers.
+        labels = torch.zeros((64, CANARY_SLOT_BYTES), dtype=torch.uint8, device=device)
+        labels_i64 = labels.view(torch.int64).view(64, CANARY_FIELDS_PER_SLOT)
+        req_to_token = torch.zeros((16, 16), dtype=torch.int32, device=device)
+        req_to_mamba = torch.zeros((16,), dtype=torch.int32, device=device)
+        req_to_mamba[1] = 3
+        req_to_mamba[2] = 5
+        pool.size = 15
+        pool.req_to_token = req_to_token
+        pool.req_index_to_mamba_index_mapping = req_to_mamba
+
+        # Static graph buffers for bs=4 (2 live reqs + 2 padding rows).
+        g_rpi = torch.tensor([1, 2, 0, 0], dtype=torch.int32, device=device)
+        g_sl = torch.tensor([2, 2, 0, 0], dtype=torch.int32, device=device)
+        g_out_loc = torch.tensor([11, 21, 0, 0], dtype=torch.int64, device=device)
+        g_ids = torch.tensor([102, 203, 0, 0], dtype=torch.int64, device=device)
+        g_pos = torch.tensor([1, 1, 0, 0], dtype=torch.int64, device=device)
+        fb = NS(
+            batch_size=4,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=g_rpi,
+            seq_lens=g_sl,
+            out_cache_loc=g_out_loc,
+            input_ids=g_ids,
+            positions=g_pos,
+        )
+
+        # Warmup before capture (enable_flag=0 -> strict no-op, JIT compiles).
+        mgr.prepare_graph_decode_in_graph(
+            fb, req_to_token_pool=pool, full_band_labels=labels
+        )
+        mgr.verify_graph_decode_in_graph(4)
+        mgr.seal_graph_decode_in_graph(4, full_band_labels=labels)
+        torch.cuda.synchronize()
+        self.assertEqual(int(v_idx.item()), 0)
+        self.assertEqual(mgr.device_verified_count, 0)
+        self.assertEqual(mgr.device_sealed_count, 0)
+
+        # Capture inside a real CUDA graph while enable_flag is still 0.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            mgr.prepare_graph_decode_in_graph(
+                fb, req_to_token_pool=pool, full_band_labels=labels
+            )
+            mgr.verify_graph_decode_in_graph(4)
+            # Simulated in-graph state update on slot 3 & 5.
+            conv[3].add_(0.25)
+            conv[5].add_(0.5)
+            mgr.seal_graph_decode_in_graph(4, full_band_labels=labels)
+        self.assertTrue(mgr._graph_buffers_frozen)
+
+        # Seed labels at pos=0 (slots 10, 20) and pos=1 (slots 11, 21), and pre-seal
+        # slots 3 (default domain) and 5 (LoRA domain) at boundary_len=1.
+        h0 = canary_chain_initial_hash()
+        h1_a = canary_chain_extend_hash(h0, 101, 0)
+        h1_b = canary_chain_extend_hash(h0, 202, 0)
+        labels_i64[10] = torch.tensor(
+            [101, 0, to_signed_int64(h0), 0], dtype=torch.int64, device=device
+        )
+        labels_i64[11] = torch.tensor(
+            [102, 1, to_signed_int64(h1_a), 0], dtype=torch.int64, device=device
+        )
+        labels_i64[20] = torch.tensor(
+            [202, 0, to_signed_int64(h0), 0], dtype=torch.int64, device=device
+        )
+        labels_i64[21] = torch.tensor(
+            [203, 1, to_signed_int64(h1_b), 0], dtype=torch.int64, device=device
+        )
+        req_to_token[1, 0] = 10
+        req_to_token[1, 1] = 11
+        req_to_token[2, 0] = 20
+        req_to_token[2, 1] = 21
+
+        lora_dom = compute_sharing_domain_hash(lora_id="adapter_x")
+        req_a = NS(
+            rid="rA",
+            origin_input_ids=[101],
+            output_ids=[102],
+            canary_prefix=None,
+            kv=NS(req_pool_idx=1),
+        )
+        req_b = NS(
+            rid="rB",
+            origin_input_ids=[202],
+            output_ids=[203],
+            lora_id="adapter_x",
+            canary_prefix=None,
+            kv=NS(req_pool_idx=2),
+        )
+        mgr.seal_req_at_boundary(req_a, slot=3, boundary_len=1, source="prefill")
+        mgr.seal_req_at_boundary(req_b, slot=5, boundary_len=1, source="prefill")
+
+        # Flip enable_flag=1 via mark_init_finished() and replay step 1 (seq_len=2).
+        from unittest.mock import patch
+
+        flag_ptr = mgr._enable_graph_state_canary.data_ptr()
+        with owner.suspend_checks_for_graph_capture():
+            self.assertEqual(int(mgr._enable_graph_state_canary.item()), 0)
+        self.assertEqual(int(mgr._enable_graph_state_canary.item()), 0)
+        owner.mark_init_finished()
+        owner._graph_decode_state_captured = True
+        self.assertIsNone(owner.decode_graph_capture_refusal(max_bs=4, width=1))
+        for obj, attr, short in (
+            (mgr, "_stage_cap", 3),
+            (mgr, "_async_entry_scratch", mgr._async_entry_scratch[:1]),
+            (mgr, "_req_domain_table", mgr._req_domain_table[:15]),
+            (mgr, "_req_unverif_table", mgr._req_unverif_table[:15]),
+            (mgr, "_host_req_domains", mgr._host_req_domains[:15]),
+            (mgr, "_host_req_unverifs", mgr._host_req_unverifs[:15]),
+            (pool, "req_index_to_mamba_index_mapping", req_to_mamba[:15]),
+        ):
+            with self.subTest(attr=attr), patch.object(obj, attr, short):
+                self.assertIsNotNone(
+                    owner.decode_graph_capture_refusal(max_bs=4, width=1)
+                )
+                self.assertTrue(owner.graph_decode_state_captured)
+        with patch.object(owner, "drain", side_effect=RuntimeError("drain")):
+            with (
+                self.assertRaisesRegex(RuntimeError, "drain"),
+                owner.suspend_checks_for_graph_capture(),
+            ):
+                self.fail("drain must precede teardown")
+        self.assertTrue(owner.graph_decode_state_captured)
+
+        # A missed bucket in one generation must not disable its replacement.
+        with owner.suspend_checks_for_graph_capture():
+            owner._graph_decode_state_missed_any = True
+        intact = records.clone()
+        with owner.suspend_checks_for_graph_capture():
+            self.assertFalse(owner._graph_decode_state_missed_any)
+            self.assertEqual(int(mgr._enable_graph_state_canary.item()), 0)
+
+            # Warm up with real, seeded slots, not just padding.
+            def checks(n):
+                fb.batch_size = n
+                mgr.prepare_graph_decode_in_graph(
+                    fb, req_to_token_pool=pool, full_band_labels=labels
+                )
+                mgr.verify_graph_decode_in_graph(n)
+                mgr.seal_graph_decode_in_graph(n, full_band_labels=labels)
+
+            for n in (2, 4):
+                checks(n)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                checks(4)
+        self.assertEqual(flag_ptr, mgr._enable_graph_state_canary.data_ptr())
+        self.assertEqual(int(mgr._enable_graph_state_canary.item()), 1)
+        self.assertTrue(torch.equal(records, intact))
+        self.assertEqual(int(v_idx.item()), 0)
+        self.assertEqual(mgr.device_verified_count, 0)
+        self.assertEqual(mgr.device_sealed_count, 2)
+        from sglang.srt.mem_cache.decode_tracking import (
+            DecodeBoundaries,
+            DecodeTracking,
+        )
+
+        sched_batch = NS(
+            reqs=[req_a, req_b],
+            forward_mode=ForwardMode.DECODE,
+            seq_lens_cpu=torch.tensor([2, 2], dtype=torch.int64),
+            mamba_track_mask=torch.zeros(2, dtype=torch.bool, device=device),
+            decode_tracking=None,
+        )
+        self.assertIsNone(mgr.build_batch_info(sched_batch).has_any_track)
+        for mask, expected in [
+            ((False,), None),
+            ((False, True), True),
+            ((False, False), False),
+        ]:
+            sched_batch.decode_tracking = DecodeTracking(
+                (0, 0), DecodeBoundaries(mask, steps=(1, 1), lazy=True)
+            )
+            fb.state_canary_batch_info = mgr.build_batch_info(sched_batch)
+            self.assertIs(fb.state_canary_batch_info.has_any_track, expected)
+        mgr.prepare_before_graph_decode_replay(
+            fb, req_to_token_pool=pool, full_band_labels=labels
+        )
+        self.assertIn(2, mgr._non_default_req_slots)
+        self.assertEqual(int(mgr._req_domain_table[2].item()), lora_dom)
+        graph.replay()
+        mgr.complete_after_graph_decode_replay(fb, full_band_labels=labels)
+        torch.cuda.synchronize()
+        self.assertEqual(int(v_idx.item()), 0)
+        self.assertEqual(mgr.device_verified_count, 2)
+        # Neither disabled warmup nor padding is a submitted check.
+        self.assertEqual(mgr.async_outcomes.sum(dim=0).tolist(), [2, 0, 0])
+        # 2 initial seals + 2 in-graph seals = 4.
+        self.assertEqual(mgr.device_sealed_count, 4)
+
+        # Now corrupt live conv bytes on slot 3 and replay step 2 -> MUST detect!
+        labels_i64[12] = torch.tensor(
+            [103, 2, to_signed_int64(canary_chain_extend_hash(h1_a, 102, 1)), 0],
+            dtype=torch.int64,
+            device=device,
+        )
+        labels_i64[22] = torch.tensor(
+            [204, 2, to_signed_int64(canary_chain_extend_hash(h1_b, 203, 1)), 0],
+            dtype=torch.int64,
+            device=device,
+        )
+        req_to_token[1, 2] = 12
+        req_to_token[2, 2] = 22
+        g_sl.copy_(torch.tensor([3, 3, 0, 0], dtype=torch.int32, device=device))
+        g_out_loc.copy_(torch.tensor([12, 22, 0, 0], dtype=torch.int64, device=device))
+        g_ids.copy_(torch.tensor([103, 204, 0, 0], dtype=torch.int64, device=device))
+        g_pos.copy_(torch.tensor([2, 2, 0, 0], dtype=torch.int64, device=device))
+        # Shrink the live batch, migrate the working state and leave the
+        # old slot corrupted. Only the remapped live slot should be checked.
+        req_to_mamba[1] = 7
+        g_rpi[1] = 0
+        # A real request without verifiable evidence still counts as skipped.
+        g_rpi[2] = 4
+        mgr._req_unverif_table[4] = 1
+        for table in (records, conv, ssm):
+            table[7].copy_(table[3])
+        conv[3, 0, 0] += 7.0
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(int(v_idx.item()), 0)
+        self.assertEqual(mgr.device_verified_count, 3)
+        self.assertEqual(mgr.async_outcomes.sum(dim=0).tolist(), [3, 0, 1])
+        self.assertEqual(mgr.device_sealed_count, 5)
+        records[7].copy_(records[3])
+        conv[7, 0, 0] += 7.0  # corrupt the newly selected slot
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertGreater(int(v_idx.item()), 0)
+
+        with (
+            self.assertRaisesRegex(RuntimeError, "capture failed"),
+            owner.suspend_checks_for_graph_capture(),
+        ):
+            owner._graph_decode_state_captured = True
+            owner._active_capture_decode_state_bs = 4
+            raise RuntimeError("capture failed")
+        self.assertFalse(owner.graph_decode_state_captured)
+        self.assertEqual(owner._active_capture_decode_state_bs, 0)
+        self.assertEqual(flag_ptr, mgr._enable_graph_state_canary.data_ptr())
+        self.assertEqual(int(mgr._enable_graph_state_canary.item()), 1)
+
     def test_chunked_4way_ilp_state_digest_matches_reference_bit_for_bit(self) -> None:
         if not torch.cuda.is_available():
             self.skipTest("CUDA required")

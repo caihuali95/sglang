@@ -563,6 +563,60 @@ def launch_state_canary_prepare_forward_kernel(
     )
 
 
+def launch_state_canary_prepare_graph_decode_kernel(
+    *,
+    req_pool_indices: torch.Tensor,
+    req_to_mamba: torch.Tensor,
+    state_id_v2p: torch.Tensor | None,
+    req_to_token: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    canary_buf: torch.Tensor,
+    req_domain_table: torch.Tensor,
+    req_unverif_table: torch.Tensor,
+    enable_flag: torch.Tensor,
+    role_hash: int,
+    out_req_indices: torch.Tensor,
+    out_phys_slots: torch.Tensor,
+    out_pre_tags: torch.Tensor,
+    out_post_tags: torch.Tensor,
+    out_post_kv_slots: torch.Tensor,
+    out_seq_lens: torch.Tensor,
+    out_domain_hashes: torch.Tensor,
+    out_active_mask: torch.Tensor,
+) -> None:
+    """Graph-capturable 1-CTA decode preparation for in-graph state canary."""
+    if req_pool_indices.numel() == 0:
+        return
+    label_rows = as_label_rows(canary_buf)
+    module = _jit_state_canary_module()
+    module.state_canary_prepare_graph_decode_cuda(
+        req_pool_indices,
+        req_to_mamba,
+        state_id_v2p,
+        req_to_token,
+        seq_lens,
+        out_cache_loc,
+        input_ids,
+        positions,
+        label_rows,
+        req_domain_table,
+        req_unverif_table,
+        enable_flag,
+        int(role_hash),
+        out_req_indices,
+        out_phys_slots,
+        out_pre_tags,
+        out_post_tags,
+        out_post_kv_slots,
+        out_seq_lens,
+        out_domain_hashes,
+        out_active_mask,
+    )
+
+
 @cache_once
 def _jit_state_canary_module() -> Module:
     return load_jit(
@@ -583,6 +637,10 @@ def _jit_state_canary_module() -> Module:
             (
                 "state_canary_prepare_forward_cuda",
                 "canary::state_canary_prepare_forward_cuda",
+            ),
+            (
+                "state_canary_prepare_graph_decode_cuda",
+                "canary::state_canary_prepare_graph_decode_cuda",
             ),
         ],
     )
