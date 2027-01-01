@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 import torch
 
 from sglang.kernels.ops.kv_canary import consts
+from sglang.kernels.ops.kv_canary.plan.admission import prepare_admission_rows
 from sglang.kernels.ops.kv_canary.verify import (
     CanaryLaunchTag,
     ForwardChecks,
@@ -73,6 +74,46 @@ def bind(work, rows, writes, window=0):
 
 
 class TestAttentionRows(CustomTestCase):
+    def test_admission_boundaries_do_not_link_adjacent_requests(self):
+        # Prefix anchor, linked suffix and a fully cached terminal. Cross
+        # both a tile boundary and a request boundary with unbound slots.
+        for start, width, lookback in ((0, 1, 0), (0, 257, 0), (5, 1, 1), (5, 1, 0)):
+            with self.subTest(start=start, lookback=lookback):
+                raw = torch.full(
+                    (3, width + lookback), 7, device="cuda", dtype=torch.int64
+                )
+                raw[0, 0] = 3
+                raw[1, -1] = 1 << 40
+                raw[2, 0] = 9
+                counts = torch.zeros(3, device="cuda", dtype=torch.int32)
+                n = torch.empty_like(counts[:1])
+                slots, pos, prev, last, bad = prepare_admission_rows(
+                    raw,
+                    start=start,
+                    width=width,
+                    first=4,
+                    limit=12,
+                    counts=counts,
+                    num_valid=n,
+                )
+                resolved = torch.where((raw >= 4) & (raw < 12), raw, consts.UNBOUND_ROW)
+                want = resolved[:, lookback:]
+                self.assertEqual(slots.tolist(), want.flatten().tolist())
+                self.assertEqual(pos.tolist(), list(range(start, start + width)) * 3)
+                self.assertEqual(
+                    prev.view(3, -1)[:, 1:].tolist(), want[:, :-1].tolist()
+                )
+                self.assertEqual(
+                    prev[::width].tolist(),
+                    resolved[:, 0].tolist()
+                    if lookback
+                    else [-1 if start == 0 else 0] * 3,
+                )
+                self.assertEqual(last.tolist(), want[:, -1].clamp_min(0).tolist())
+                self.assertEqual(bad.tolist(), (want.flatten() < 0).tolist())
+                self.assertEqual(counts.tolist(), [int(bad.sum()), 0, 0])
+                self.assertEqual(n.item(), 3 * width)
+
     def test_bad_metadata_suppresses_writes_and_reports_a_distinct_status(self):
         work = workspace([1, 1])
         rows = PhysicalRows.packed(ids([4, 5]), ids([0, 1, 2]))

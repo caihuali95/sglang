@@ -224,6 +224,22 @@ def _make_state_mgr(
 
 
 class TestPDAdmissionSpanAndVerification(CustomTestCase):
+    def test_terminal_staging_reuses_storage_for_state_tags(self):
+        from sglang.srt.kv_canary.pd_admission import _AdmissionWorkspace
+
+        ws = _AdmissionWorkspace(_device())
+        with self.assertRaisesRegex(ValueError, "equal length"):
+            ws.stage_term_inputs([1], [])
+        for n in (65, 1):
+            positions = list(range(n))
+            hashes = [-i - 1 for i in positions]
+            h, pos = ws.stage_term_inputs(hashes, positions)
+            self.assertEqual(h.tolist(), hashes)
+            self.assertEqual(pos.tolist(), positions)
+            tags, unused = ws.stage_term_inputs([42])
+            self.assertEqual(tags.tolist(), [42])
+            self.assertEqual(unused.numel(), 0)
+
     def test_resolve_retained_spans_covers_suffix_cropped_swa_sink_tail_and_zero_new_rows(
         self,
     ):

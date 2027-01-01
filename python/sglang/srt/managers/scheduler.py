@@ -2025,6 +2025,9 @@ class Scheduler(
                 self._canary_admission_exchange = get_shm_exchange(
                     self.attn_tp_cpu_group, kind="canary_admission", width=4 * 32
                 )
+                from sglang.srt.kv_canary.pd_admission import warmup_pd_admission
+
+                warmup_pd_admission(self._canary_managers)
             buffer_multiplier = (
                 8 if is_minimax_sparse(self.model_config.hf_config) else 2
             )
