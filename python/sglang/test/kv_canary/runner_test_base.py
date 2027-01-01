@@ -17,11 +17,6 @@ from sglang.srt.kv_canary.storage.api import CanaryBand
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
-from sglang.test.kv_canary.fixtures import (
-    DEFAULT_DEVICE,
-    make_band,
-    make_req_to_token_pool,
-)
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -81,6 +76,9 @@ def make_manager(
     speculative_num_steps: int = 1,
     is_eagle_draft_decode: bool = False,
 ) -> CanaryManager:
+    # The CPU transfer tests also import slot_counts without an accelerator.
+    from sglang.test.kv_canary.fixtures import make_band, make_req_to_token_pool
+
     if config is None:
         config = make_config()
     if perturb_config is None:
@@ -118,8 +116,19 @@ def make_manager(
     )
 
 
+def slot_counts(manager: CanaryManager) -> tuple[int, int]:
+    """Synchronize and read cumulative verification and write counts for tests."""
+    state = manager._device_state
+    return (
+        state.verify_slot_counters.sum().item(),
+        state.write_slot_counters.sum().item(),
+    )
+
+
 class CanaryManagerTestCase(CustomTestCase):
     def setUp(self) -> None:
+        from sglang.test.kv_canary.fixtures import DEFAULT_DEVICE
+
         self.device = DEFAULT_DEVICE
         # Stub plan/verify/write kernels so CPU runs don't need CUDA JIT.
         self._patchers = [
