@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 
+from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.gate import (
@@ -18,11 +19,17 @@ from sglang.srt.kv_canary.pd_labels import (
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.kv_canary.state_canary import (
+    StateCanaryManager,
+    enumerate_mamba_pool_entries,
+)
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
+from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_parallel,
     get_spec,
 )
 
@@ -107,6 +114,38 @@ def install_canary(
         is_eagle_draft_decode=model_runner.is_draft_worker,
         runner_label=runner_label,
     )
+    if (
+        get_disagg().disaggregation_mode == "null"
+        and not model_runner.is_draft_worker
+        and model_runner.req_to_token_pool.holds_state_slots
+    ):
+        state_obj = getattr(model_runner.req_to_token_pool, "state", None)
+        state_pool = getattr(state_obj, "pool", None)
+        if isinstance(state_pool, MambaPool) and enumerate_mamba_pool_entries(
+            state_pool
+        ):
+            parallel = get_parallel()
+            tag_idx = CanaryLaunchTag.STATE_VERIFY.value
+            state_canary = StateCanaryManager.attach_static(
+                mamba_pool=state_pool,
+                mode=config.mode,
+                attn_tp_size=parallel.attn_tp_size,
+                attn_tp_rank=parallel.attn_tp_rank,
+                pp_size=parallel.pp_size,
+                pp_rank=parallel.pp_rank,
+                state_layers=config.state_layers,
+                violation_log=manager._device_state.violation_log,
+                verified_counter=manager._device_state.verify_slot_counters[
+                    tag_idx : tag_idx + 1
+                ],
+                kernel_run_counter=manager._device_state.kernel_run_counters[
+                    tag_idx : tag_idx + 1
+                ],
+            )
+            manager.attach_state_canary(
+                state_canary,
+                runner_ids=getattr(model_runner, "runner_ids", None),
+            )
     _attach_to_model_runner(model_runner=model_runner, manager=manager)
 
     # Single-line summary of every knob that controls canary behavior at boot time.

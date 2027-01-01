@@ -129,6 +129,29 @@ class TestSelfUnitManagerHealth(CanaryManagerTestCase):
             manager.drain()
         manager.drain()  # No new sample or duplicate alert.
 
+    def test_sweep_and_reuse_advance_idle_metrics(self):
+        from unittest.mock import patch
+
+        from sglang.srt.kv_canary.metrics import CanaryMetricsSink
+
+        manager = make_manager(device=self.device)
+        sink = CanaryMetricsSink()
+        manager.attach_metrics_sink(sink)
+        logger = manager._stats_logger
+        with patch.object(
+            logger, "_snapshot_device_payload", wraps=logger._snapshot_device_payload
+        ) as sample:
+            logger.flush_metrics()
+            logger.flush_metrics()
+            self.assertEqual(sample.call_count, 1)
+            manager._sweep_orchestrator._sweep_passes += 1
+            logger.flush_metrics()
+            manager.record_decode_prefix_reuse(5)
+            logger.flush_metrics()
+            logger.flush_metrics()
+            self.assertEqual(sample.call_count, 3)
+        self.assertEqual(sink.snapshot()["tokens"]["target", "decode_prefix_reuse"], 5)
+
     def test_periodic_stats_log_every_n_step(self) -> None:
         """Verify periodic stats are logged at the configured interval with separate verify/write counts."""
         config = make_config(stats_print_every_n_steps=5)
@@ -142,9 +165,11 @@ class TestSelfUnitManagerHealth(CanaryManagerTestCase):
                 manager._stats_logger.step()
                 manager._outer_step_counter += 1
         log_text = "\n".join(cm.output)
-        self.assertIn(f"protected_tokens={7 * n_tags}", log_text)
-        self.assertIn(f"verify_tokens={3 * n_tags}", log_text)
+        kv_verify_tags = n_tags - 1
+        self.assertIn(f"protected_tokens={3 * kv_verify_tags + 4 * n_tags}", log_text)
+        self.assertIn(f"verify_tokens={3 * kv_verify_tags}", log_text)
         self.assertIn(f"write_tokens={4 * n_tags}", log_text)
+        self.assertIn("state_verify=3", log_text)
         self.assertTrue("step=5" in log_text or "step=10" in log_text)
 
 

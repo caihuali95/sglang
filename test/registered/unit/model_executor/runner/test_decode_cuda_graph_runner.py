@@ -650,6 +650,7 @@ class TestLateDecodeGraphRecaptureGuard(CustomTestCase):
         sfm = SimpleNamespace(phase_checker=self.phase)
         sfm.abort_forward = lambda: SingleForwardManager.abort_forward(sfm)
         mgr = CaptureChecks()
+        mgr._state_canary = None
         mgr._init_finished = False
         mgr._single_forward_managers = (sfm,)
         mgr._device_state = SimpleNamespace(enable_chain_position_assert=self.chain)

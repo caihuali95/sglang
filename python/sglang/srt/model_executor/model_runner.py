@@ -2470,6 +2470,20 @@ class ModelRunner:
         forward_batch.mamba_cow_src_indices = None
         forward_batch.mamba_cow_dst_indices = None
 
+    def _verify_state_canary_before_forward(self, forward_batch: ForwardBatch) -> None:
+        if (
+            not self.is_draft_worker
+            and self.canary_manager is not None
+            and self.canary_manager.state_canary is not None
+            and not (
+                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            )
+        ):
+            self.canary_manager.verify_state_before_forward(
+                forward_batch,
+                runner_ids=self.runner_ids,
+            )
+
     @_in_model_scope
     def _forward_raw(
         self,
@@ -2517,6 +2531,7 @@ class ModelRunner:
 
             # Replay cuda graph if applicable
             if can_run_graph:
+                self._verify_state_canary_before_forward(forward_batch)
                 ret = self.decode_cuda_graph_runner.execute(
                     forward_batch,
                     pp_proxy_tensors=pp_proxy_tensors,
@@ -2534,6 +2549,7 @@ class ModelRunner:
             # Deferred mamba COW/clear on the forward stream, before the extend
             # dispatch below reads the pool.
             self._maybe_execute_deferred_mamba_cow_and_clear(forward_batch)
+            self._verify_state_canary_before_forward(forward_batch)
 
             dwdp_mgr = get_global_dwdp_manager()
             if dwdp_mgr is not None:

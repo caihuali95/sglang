@@ -860,6 +860,10 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
                 runner._prepare_eager_forward_batch = MethodType(
                     ModelRunner._prepare_eager_forward_batch, runner
                 )
+                runner.canary_manager = None
+                runner._verify_state_canary_before_forward = MethodType(
+                    ModelRunner._verify_state_canary_before_forward, runner
+                )
 
                 def _graph_execute(batch, pp_proxy_tensors=None):
                     seen_gpu_counts.append(

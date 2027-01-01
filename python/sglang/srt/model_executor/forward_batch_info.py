@@ -886,6 +886,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # kv-canary token-id validator snapshot
     req_all_ids_flat: Optional[torch.Tensor] = None
     req_all_ids_lens: Optional[torch.Tensor] = None
+    # kv-canary recurrent-state sharing-domain and boundary-tag snapshot
+    state_canary_batch_info: Optional[Any] = None
 
     # Attention planning state. True iff attention metadata for this batch has
     # already been planned outside ModelRunner.forward (multi-step draft
@@ -1280,6 +1282,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if envs.SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT.get():
             ret.req_all_ids_flat, ret.req_all_ids_lens = compute_req_all_ids_info(
                 batch.reqs
+            )
+
+        if (
+            not model_runner.is_draft_worker
+            and model_runner.canary_manager is not None
+            and model_runner.canary_manager.state_canary is not None
+            and not ret.forward_mode.is_idle()
+        ):
+            ret.state_canary_batch_info = (
+                model_runner.canary_manager.state_canary.build_batch_info(batch)
             )
 
         if batch.extend_input_logprob_token_ids is not None:

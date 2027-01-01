@@ -1031,6 +1031,111 @@ __global__ __launch_bounds__(kStateDigestBlockSize, 4) void state_canary_verify_
   }
 }
 
+SGL_DEVICE int64_t read_idx_any(const void* ptr, bool is_i64, int64_t idx) {
+  return is_i64 ? static_cast<const int64_t*>(ptr)[idx] : static_cast<int64_t>(static_cast<const int32_t*>(ptr)[idx]);
+}
+
+struct StatePrepareForwardParams {
+  const void* req_pool_indices;
+  bool req_is_i64;
+  const void* req_to_mamba;
+  bool mamba_map_is_i64;
+  int64_t num_req_map;
+  const void* state_id_v2p;
+  bool v2p_is_i64;
+  int64_t num_v2p;
+  const void* req_to_token;
+  bool table_is_i64;
+  int64_t table_rows;
+  int64_t table_cols;
+  int64_t table_stride0;
+  const void* seq_lens;
+  bool seq_is_i64;
+  const void* extend_prefix_lens;
+  bool ext_is_i64;
+  const void* out_cache_loc;
+  bool out_loc_is_i64;
+  int64_t out_loc_len;
+  LabelRows labels;
+  int64_t num_label_slots;
+  bool has_labels;
+  const int64_t* domain_hashes;
+  const int64_t* cpu_pre_tags;
+  const int64_t* unverif_mask;
+  bool is_extend;
+  bool cpu_missing_pre;
+  bool need_post_kv_slots;
+  uint64_t role_hash;
+  int32_t bs;
+  int64_t* out_req_indices;
+  int64_t* out_phys_slots;
+  int64_t* out_pre_tags;
+  int64_t* out_post_kv_slots;
+  int64_t* out_seq_lens;
+  uint8_t* out_active_mask;
+};
+
+__global__ void state_canary_prepare_forward_kernel(const StatePrepareForwardParams __grid_constant__ p) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (b >= p.bs) {
+    return;
+  }
+  const int64_t req_idx = read_idx_any(p.req_pool_indices, p.req_is_i64, b);
+  p.out_req_indices[b] = req_idx;
+  const bool unverif = (p.unverif_mask != nullptr && p.unverif_mask[b] != 0);
+  const bool active = (req_idx > 0) && !unverif;
+  p.out_active_mask[b] = active ? 1 : 0;
+
+  int64_t logical = 0;
+  if (req_idx >= 0 && req_idx < p.num_req_map) {
+    logical = read_idx_any(p.req_to_mamba, p.mamba_map_is_i64, req_idx);
+  }
+  int64_t phys = logical;
+  if (p.state_id_v2p != nullptr && logical >= 0 && logical < p.num_v2p) {
+    phys = read_idx_any(p.state_id_v2p, p.v2p_is_i64, logical);
+  }
+  p.out_phys_slots[b] = phys;
+
+  const int64_t sl = (p.seq_lens != nullptr) ? read_idx_any(p.seq_lens, p.seq_is_i64, b) : 0;
+  p.out_seq_lens[b] = sl;
+
+  int64_t pre_tag = (p.cpu_pre_tags != nullptr) ? p.cpu_pre_tags[b] : 0;
+  if (!active) {
+    pre_tag = 0;
+  } else if (p.cpu_missing_pre && pre_tag == 0) {
+    const int64_t pre_len =
+        p.is_extend ? ((p.extend_prefix_lens != nullptr) ? read_idx_any(p.extend_prefix_lens, p.ext_is_i64, b) : 0)
+                    : (sl > 1 ? sl - 1 : 0);
+    if (pre_len > 0) {
+      if (p.has_labels && p.domain_hashes != nullptr) {
+        const bool in_bounds = (req_idx > 0 && req_idx < p.table_rows && pre_len <= p.table_cols);
+        const int64_t kv_slot =
+            in_bounds ? read_idx_any(p.req_to_token, p.table_is_i64, req_idx * p.table_stride0 + (pre_len - 1)) : 0;
+        if (kv_slot > 0 && kv_slot < p.num_label_slots) {
+          const uint64_t chain_hash = compute_slot_hash(p.labels, kv_slot);
+          pre_tag = static_cast<int64_t>(compute_state_prefix_tag_u64(
+              chain_hash, static_cast<uint64_t>(pre_len), static_cast<uint64_t>(p.domain_hashes[b]), p.role_hash));
+        } else {
+          pre_tag = kStateTagMissingEvidence;
+        }
+      } else {
+        pre_tag = kStateTagMissingEvidence;
+      }
+    }
+  }
+  p.out_pre_tags[b] = pre_tag;
+
+  if (p.need_post_kv_slots) {
+    int64_t post_kv = 0;
+    if (!p.is_extend && p.out_cache_loc != nullptr && b < p.out_loc_len) {
+      post_kv = read_idx_any(p.out_cache_loc, p.out_loc_is_i64, b);
+    } else if (active && sl > 0 && req_idx > 0 && req_idx < p.table_rows && sl <= p.table_cols) {
+      post_kv = read_idx_any(p.req_to_token, p.table_is_i64, req_idx * p.table_stride0 + (sl - 1));
+    }
+    p.out_post_kv_slots[b] = post_kv;
+  }
+}
+
 inline void state_canary_seal_cuda(
     tvm::ffi::TensorView records,
     tvm::ffi::TensorView slots,
@@ -1635,6 +1740,121 @@ inline bool _check_int_32_or_64(const tvm::ffi::TensorView& tv, const char* name
   CHECK_HOST(dt.code == kDLInt && (dt.bits == 32 || dt.bits == 64) && dt.lanes == 1)
       << "kv-canary: " << name << " must be int32 or int64";
   return dt.bits == 64;
+}
+
+inline void state_canary_prepare_forward_cuda(
+    tvm::ffi::TensorView req_pool_indices,
+    tvm::ffi::TensorView req_to_mamba,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> state_id_v2p,
+    tvm::ffi::TensorView req_to_token,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> seq_lens,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> extend_prefix_lens,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> out_cache_loc,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> canary_buf,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> domain_hashes,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> cpu_pre_tags,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> unverif_mask,
+    bool is_extend,
+    bool cpu_missing_pre,
+    bool need_post_kv_slots,
+    int64_t role_hash,
+    tvm::ffi::TensorView out_req_indices,
+    tvm::ffi::TensorView out_phys_slots,
+    tvm::ffi::TensorView out_pre_tags,
+    tvm::ffi::TensorView out_post_kv_slots,
+    tvm::ffi::TensorView out_seq_lens,
+    tvm::ffi::TensorView out_active_mask) {
+  using namespace host;
+
+  SymbolicSize bs = {"bs"};
+  SymbolicDevice device_;
+  device_.set_options<kDLGPU>();
+
+  TensorMatcher({bs}).with_dtype<int32_t, int64_t>().with_device<kDLGPU>(device_).verify(req_pool_indices);
+  TensorMatcher({-1}).with_dtype<int32_t, int64_t>().with_device<kDLGPU>(device_).verify(req_to_mamba);
+  TensorMatcher({-1, -1}).with_strides({-1, 1}).with_dtype<int32_t, int64_t>().with_device<kDLGPU>(device_).verify(
+      req_to_token);
+  TensorMatcher({bs})
+      .with_dtype<int64_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(out_req_indices)
+      .verify(out_phys_slots)
+      .verify(out_pre_tags)
+      .verify(out_post_kv_slots)
+      .verify(out_seq_lens);
+  TensorMatcher({bs}).with_dtype<uint8_t>().with_device<kDLGPU>(device_).verify(out_active_mask);
+
+  const int64_t n = bs.unwrap();
+  if (n <= 0) {
+    return;
+  }
+
+  StatePrepareForwardParams p{};
+  p.req_pool_indices = req_pool_indices.data_ptr();
+  p.req_is_i64 = _check_int_32_or_64(req_pool_indices, "req_pool_indices");
+  p.req_to_mamba = req_to_mamba.data_ptr();
+  p.mamba_map_is_i64 = _check_int_32_or_64(req_to_mamba, "req_to_mamba");
+  p.num_req_map = req_to_mamba.size(0);
+  if (state_id_v2p.has_value()) {
+    TensorMatcher({-1}).with_dtype<int32_t, int64_t>().with_device<kDLGPU>(device_).verify(state_id_v2p.value());
+    p.state_id_v2p = state_id_v2p.value().data_ptr();
+    p.v2p_is_i64 = _check_int_32_or_64(state_id_v2p.value(), "state_id_v2p");
+    p.num_v2p = state_id_v2p.value().size(0);
+  }
+  p.req_to_token = req_to_token.data_ptr();
+  p.table_is_i64 = _check_int_32_or_64(req_to_token, "req_to_token");
+  p.table_rows = req_to_token.size(0);
+  p.table_cols = req_to_token.size(1);
+  p.table_stride0 = req_to_token.stride(0);
+
+  if (seq_lens.has_value()) {
+    TensorMatcher({bs}).with_dtype<int32_t, int64_t>().with_device<kDLGPU>(device_).verify(seq_lens.value());
+    p.seq_lens = seq_lens.value().data_ptr();
+    p.seq_is_i64 = _check_int_32_or_64(seq_lens.value(), "seq_lens");
+  }
+  if (extend_prefix_lens.has_value()) {
+    TensorMatcher({bs}).with_dtype<int32_t, int64_t>().with_device<kDLGPU>(device_).verify(extend_prefix_lens.value());
+    p.extend_prefix_lens = extend_prefix_lens.value().data_ptr();
+    p.ext_is_i64 = _check_int_32_or_64(extend_prefix_lens.value(), "extend_prefix_lens");
+  }
+  if (out_cache_loc.has_value()) {
+    TensorMatcher({-1}).with_dtype<int32_t, int64_t>().with_device<kDLGPU>(device_).verify(out_cache_loc.value());
+    p.out_cache_loc = out_cache_loc.value().data_ptr();
+    p.out_loc_is_i64 = _check_int_32_or_64(out_cache_loc.value(), "out_cache_loc");
+    p.out_loc_len = out_cache_loc.value().size(0);
+  }
+  if (canary_buf.has_value()) {
+    p.labels = match_label_rows(canary_buf.value(), device_);
+    p.num_label_slots = canary_buf.value().size(0) * canary_buf.value().size(1);
+    p.has_labels = true;
+  }
+  if (domain_hashes.has_value()) {
+    TensorMatcher({bs}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(domain_hashes.value());
+    p.domain_hashes = static_cast<const int64_t*>(domain_hashes.value().data_ptr());
+  }
+  if (cpu_pre_tags.has_value()) {
+    TensorMatcher({bs}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(cpu_pre_tags.value());
+    p.cpu_pre_tags = static_cast<const int64_t*>(cpu_pre_tags.value().data_ptr());
+  }
+  if (unverif_mask.has_value()) {
+    TensorMatcher({bs}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(unverif_mask.value());
+    p.unverif_mask = static_cast<const int64_t*>(unverif_mask.value().data_ptr());
+  }
+  p.is_extend = is_extend;
+  p.cpu_missing_pre = cpu_missing_pre;
+  p.need_post_kv_slots = need_post_kv_slots;
+  p.role_hash = static_cast<uint64_t>(role_hash);
+  p.bs = static_cast<int32_t>(n);
+  p.out_req_indices = static_cast<int64_t*>(out_req_indices.data_ptr());
+  p.out_phys_slots = static_cast<int64_t*>(out_phys_slots.data_ptr());
+  p.out_pre_tags = static_cast<int64_t*>(out_pre_tags.data_ptr());
+  p.out_post_kv_slots = static_cast<int64_t*>(out_post_kv_slots.data_ptr());
+  p.out_seq_lens = static_cast<int64_t*>(out_seq_lens.data_ptr());
+  p.out_active_mask = static_cast<uint8_t*>(out_active_mask.data_ptr());
+
+  constexpr uint32_t kThreads = 128;
+  const uint32_t blocks = static_cast<uint32_t>((n + kThreads - 1) / kThreads);
+  LaunchKernel(blocks, kThreads, device_.unwrap())(state_canary_prepare_forward_kernel, p);
 }
 
 }  // namespace canary

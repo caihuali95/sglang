@@ -1,7 +1,6 @@
 """Prefix-, sharing-domain-, and shard-bound recurrent-state canary manager.
 
-Protects ShortConv, Mamba2, GDN, and KDA recurrent states (and separate ring
-states such as DRAFT_RING) against silent byte corruption, stale checkpoints,
+Protects ShortConv, Mamba2, GDN, and KDA recurrent states against silent byte corruption, stale checkpoints,
 unsealed slots, and same-length whole-state swaps.
 
 Core invariants:
@@ -22,6 +21,7 @@ Core invariants:
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import msgspec
@@ -29,23 +29,40 @@ import torch
 
 from sglang.kernels.ops.kv_canary.consts import (
     STATE_CANARY_FIELDS_PER_SLOT,
+    STATE_TAG_MISSING_EVIDENCE,
     U64_MASK,
     FailReason,
     to_signed_int64,
 )
 from sglang.kernels.ops.kv_canary.state import (
     StateEntryDescriptor,
+    StateEntryDeviceTable,
     compute_role_hash,
     compute_state_entry_meta_hash,
     compute_state_prefix_tag,
+    launch_state_canary_derive_tags_from_labels_kernel,
+    launch_state_canary_prepare_forward_kernel,
+    launch_state_canary_seal_kernel,
+    launch_state_canary_verify_kernel,
 )
 from sglang.kernels.ops.kv_canary.state_ref import xxh64_bytes
+from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
+from sglang.srt.kv_canary.config import CanaryMode
+from sglang.srt.kv_canary.metrics import (
+    STATE_SOURCE_INDEX,
+    STATE_SOURCES_ORDERED,
+    CanaryMetricsSink,
+    normalize_state_source,
+)
 from sglang.srt.kv_canary.prefix import ExpectedPrefix
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 
 if TYPE_CHECKING:
+    from sglang.srt.kv_canary.state import ViolationLog
     from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.memory_pool import MambaPool
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
 
@@ -561,3 +578,1651 @@ def build_state_shard_layout(
             for e in entries
         ),
     )
+
+
+class StateCanaryBatchInfo:
+    """Per-forward host snapshot of sharing domains and CPU-known boundary tags.
+
+    Built once in ``ForwardBatch.init_new`` while ``batch.reqs`` is live.
+    Avoids allocating pageable CPU tensors on the hot path by storing Python
+    lists and constructing CPU ``torch.Tensor`` views lazily on demand.
+    """
+
+    __slots__ = (
+        "batch_size",
+        "_domain_hashes_cpu",
+        "_unverifiable_mask_cpu",
+        "_pre_tags_cpu",
+        "_post_tags_cpu",
+        "_track_tags_cpu",
+        "domain_hashes_list",
+        "unverifiable_list",
+        "pre_tags_list",
+        "post_tags_list",
+        "track_tags_list",
+        "req_pool_indices_list",
+        "all_default_domain",
+        "has_unverifiable",
+        "has_missing_pre",
+        "all_missing_pre",
+        "has_missing_post",
+        "all_missing_post",
+        "has_missing_track",
+        "has_any_track",
+    )
+
+    def __init__(
+        self,
+        *,
+        batch_size: int,
+        domain_hashes_cpu: Optional[torch.Tensor] = None,
+        unverifiable_mask_cpu: Optional[torch.Tensor] = None,
+        pre_tags_cpu: Optional[torch.Tensor] = None,
+        post_tags_cpu: Optional[torch.Tensor] = None,
+        track_tags_cpu: Optional[torch.Tensor] = None,
+        domain_hashes_list: Optional[list[int]] = None,
+        unverifiable_list: Optional[list[bool]] = None,
+        pre_tags_list: Optional[list[int]] = None,
+        post_tags_list: Optional[list[int]] = None,
+        track_tags_list: Optional[list[int]] = None,
+        req_pool_indices_list: Optional[list[Optional[int]]] = None,
+        all_default_domain: Optional[bool] = None,
+        has_unverifiable: Optional[bool] = None,
+        has_missing_pre: Optional[bool] = None,
+        all_missing_pre: Optional[bool] = None,
+        has_missing_post: Optional[bool] = None,
+        all_missing_post: Optional[bool] = None,
+        has_missing_track: Optional[bool] = None,
+        has_any_track: Optional[bool] = None,
+    ) -> None:
+        self.batch_size = int(batch_size)
+        self._domain_hashes_cpu = domain_hashes_cpu
+        self._unverifiable_mask_cpu = unverifiable_mask_cpu
+        self._pre_tags_cpu = pre_tags_cpu
+        self._post_tags_cpu = post_tags_cpu
+        self._track_tags_cpu = track_tags_cpu
+        self.domain_hashes_list = domain_hashes_list
+        self.unverifiable_list = unverifiable_list
+        self.pre_tags_list = pre_tags_list
+        self.post_tags_list = post_tags_list
+        self.track_tags_list = track_tags_list
+        self.req_pool_indices_list = req_pool_indices_list
+        self.all_default_domain = all_default_domain
+        self.has_unverifiable = has_unverifiable
+        self.has_missing_pre = has_missing_pre
+        self.all_missing_pre = all_missing_pre
+        self.has_missing_post = has_missing_post
+        self.all_missing_post = all_missing_post
+        self.has_missing_track = has_missing_track
+        self.has_any_track = has_any_track
+
+    @property
+    def domain_hashes_cpu(self) -> torch.Tensor:
+        if self._domain_hashes_cpu is None:
+            self._domain_hashes_cpu = torch.tensor(
+                self.domain_hashes_list or [], dtype=torch.int64
+            )
+        return self._domain_hashes_cpu
+
+    @property
+    def unverifiable_mask_cpu(self) -> torch.Tensor:
+        if self._unverifiable_mask_cpu is None:
+            self._unverifiable_mask_cpu = torch.tensor(
+                self.unverifiable_list or [], dtype=torch.bool
+            )
+        return self._unverifiable_mask_cpu
+
+    @property
+    def pre_tags_cpu(self) -> torch.Tensor:
+        if self._pre_tags_cpu is None:
+            self._pre_tags_cpu = torch.tensor(
+                self.pre_tags_list or [], dtype=torch.int64
+            )
+        return self._pre_tags_cpu
+
+    @property
+    def post_tags_cpu(self) -> torch.Tensor:
+        if self._post_tags_cpu is None:
+            self._post_tags_cpu = torch.tensor(
+                self.post_tags_list or [], dtype=torch.int64
+            )
+        return self._post_tags_cpu
+
+    @property
+    def track_tags_cpu(self) -> Optional[torch.Tensor]:
+        if self._track_tags_cpu is None and self.track_tags_list is not None:
+            self._track_tags_cpu = torch.tensor(self.track_tags_list, dtype=torch.int64)
+        return self._track_tags_cpu
+
+
+class _PreparedStateForward(msgspec.Struct, frozen=True, kw_only=True):
+    """Pre-forward owned snapshot of physical state slots and boundary KV slots.
+
+    Captured strictly before ``model.forward`` / ``shared_read_done`` so post-forward
+    sealing and perturbation never re-read scheduler-shared mapping tables."""
+
+    batch_id: int
+    bs: int
+    req_indices: torch.Tensor
+    phys_slots: torch.Tensor
+    active_req: torch.Tensor
+    track_phys: Optional[torch.Tensor]
+    post_kv_slots: Optional[torch.Tensor]
+    track_kv_slots: Optional[torch.Tensor]
+    domain_dev: Optional[torch.Tensor] = None
+    seq_lens: Optional[torch.Tensor] = None
+    cpu_missing_post: bool = False
+    all_missing_post: bool = False
+    cpu_missing_track: bool = False
+    has_any_track: bool = True
+    fast_path: bool = False
+
+
+class StateCanaryManager:
+    """Shared recurrent-state canary manager for Static and Unified adapters."""
+
+    def __init__(
+        self,
+        *,
+        records: torch.Tensor,
+        entries: Sequence[StateEntryDescriptor],
+        shard_layout: StateShardLayout,
+        mode: CanaryMode,
+        violation_log: Optional[ViolationLog] = None,
+        verified_counter: Optional[torch.Tensor] = None,
+        kernel_run_counter: Optional[torch.Tensor] = None,
+        static_sibling: Optional[StaticStateCanarySlotState] = None,
+    ) -> None:
+        if not entries:
+            raise ValueError(
+                "kv-canary: StateCanaryManager requires at least one active state entry"
+            )
+        self.records = records
+        self.device = records.device
+        self.entries = tuple(entries)
+        self.shard_layout = shard_layout
+        self.shard_layout_hash = shard_layout.shard_layout_hash()
+        self.role = shard_layout.role
+        self.role_hash = compute_role_hash(self.role)
+        self.wire_key = shard_layout.wire_key()
+        self.mode = mode
+        self._violation_log = violation_log
+        self._verified_counter = verified_counter
+        self._kernel_run_counter = kernel_run_counter
+        self._sealed_counter = torch.zeros(1, dtype=torch.int64, device=self.device)
+        self.static_sibling = static_sibling
+        self._entry_table = StateEntryDeviceTable.from_entries(
+            self.entries, device=self.device
+        )
+        # Submissions include inactive slots. Device counters track completed work.
+        self.submitted_verifies_by_source: Counter[str] = Counter()
+        self.submitted_seals_by_source: Counter[str] = Counter()
+        self.unverifiable_count: int = 0
+        self.failure_count: int = 0
+        # Device-side [verified, failed, skipped] accumulators per normalized
+        # state source for asynchronous verify_slots(sync=False) calls.
+        self._async_outcomes = torch.zeros(
+            (len(STATE_SOURCES_ORDERED), 3), dtype=torch.int64, device=self.device
+        )
+        self._metrics_sink: Optional[CanaryMetricsSink] = None
+        self._init_finished: bool = False
+        self._enable_graph_state_canary = torch.zeros(
+            1, dtype=torch.int32, device=self.device
+        )
+        self._graph_buffers_frozen: bool = False
+        self._req_domain_table: Optional[torch.Tensor] = None
+        self._req_unverif_table: Optional[torch.Tensor] = None
+        self._host_req_domains: list[int] = []
+        self._host_req_unverifs: list[int] = []
+        self._non_default_req_slots: set[int] = set()
+        self._graph_replay_pending: Optional[
+            tuple[
+                int,
+                int,
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+                bool,
+                bool,
+            ]
+        ] = None
+        self._prepared_forward: Optional[_PreparedStateForward] = None
+        self._last_sealed_working_slots: Optional[torch.Tensor] = None
+        self._last_sealed_req_indices: Optional[torch.Tensor] = None
+        self._last_sealed_raw: Optional[
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = None
+        init_rows = max(32, min(int(records.shape[0]), 256))
+        num_chunks = self._entry_table.num_digest_chunks
+        # Separate runner-owned scratch buffers for async forward-stream work vs
+        # synchronous boundary calls (PD/CoW/restore) so concurrent streams never
+        # alias entry digests.
+        self._async_entry_scratch = torch.empty(
+            (init_rows * num_chunks,), dtype=torch.int64, device=self.device
+        )
+        self._sync_entry_scratch = torch.empty(
+            (init_rows * num_chunks,), dtype=torch.int64, device=self.device
+        )
+        self._stage_cap = max(64, init_rows)
+        self._alloc_stage_buffers(self._stage_cap)
+
+    def _alloc_stage_buffers(self, cap: int) -> None:
+        self._stage_cap = int(cap)
+        pin = self.device.type == "cuda"
+        self._pinned_ring = torch.empty(
+            (4, 3, self._stage_cap), dtype=torch.int64, pin_memory=pin
+        )
+        self._pinned_ring_np = self._pinned_ring.numpy()
+        self._stage_cursor = 0
+        self._stage_events = (
+            [torch.cuda.Event() for _ in self._pinned_ring] if pin else []
+        )
+        self._dev_stage = torch.empty(
+            (3, self._stage_cap), dtype=torch.int64, device=self.device
+        )
+        self._work_req_indices = torch.empty(
+            (self._stage_cap,), dtype=torch.int64, device=self.device
+        )
+        self._work_phys_slots = torch.empty(
+            (self._stage_cap,), dtype=torch.int64, device=self.device
+        )
+        self._work_pre_tags = torch.empty(
+            (self._stage_cap,), dtype=torch.int64, device=self.device
+        )
+        self._work_post_kv_slots = torch.empty(
+            (self._stage_cap,), dtype=torch.int64, device=self.device
+        )
+        self._work_post_tags = torch.empty(
+            (self._stage_cap,), dtype=torch.int64, device=self.device
+        )
+        self._work_seq_lens = torch.empty(
+            (self._stage_cap,), dtype=torch.int64, device=self.device
+        )
+        self._work_active_mask = torch.empty(
+            (self._stage_cap,), dtype=torch.uint8, device=self.device
+        )
+        # Self-resetting per-slot CTA completion counters for fused multi-CTA
+        # verify/seal (row 0 = verify, row 1 = seal on forward_stream).
+        self._graph_slot_done = torch.zeros(
+            (2, self._stage_cap), dtype=torch.int32, device=self.device
+        )
+        # Separate reusable scratch for synchronous boundary verify_slots calls
+        # (PD admission, CoW, restore) so concurrent streams never alias.
+        self._sync_slot_done = torch.zeros(
+            (self._stage_cap,), dtype=torch.int32, device=self.device
+        )
+        self._sync_verify_buf = torch.empty(
+            (4, self._stage_cap), dtype=torch.int64, device=self.device
+        )
+        self._sync_verify_pinned = torch.empty(
+            (3, self._stage_cap), dtype=torch.int64, pin_memory=pin
+        )
+        self._sync_verify_event = torch.cuda.Event() if pin else None
+
+    def _acquire_stage(self) -> int:
+        # CPU writes must wait for the previous H2D reader of this slot.
+        slot = self._stage_cursor
+        self._stage_cursor = (slot + 1) % len(self._stage_events)
+        done = self._stage_events[slot]
+        if not done.query():
+            done.synchronize()
+        return slot
+
+    def _copy_stage(self, slot: int, dst: torch.Tensor, src: torch.Tensor) -> None:
+        dst.copy_(src, non_blocking=True)
+        self._stage_events[slot].record(torch.cuda.current_stream(self.device))
+
+    def _get_sync_verify_scratch(
+        self, n_slots: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        need = max(1, int(n_slots))
+        if int(self._sync_verify_buf.shape[1]) < need:
+            cap = max(need, int(self._sync_verify_buf.shape[1]) * 2)
+            pin = self.device.type == "cuda"
+            self._sync_slot_done = torch.zeros(
+                (cap,), dtype=torch.int32, device=self.device
+            )
+            self._sync_verify_buf = torch.empty(
+                (4, cap), dtype=torch.int64, device=self.device
+            )
+            self._sync_verify_pinned = torch.empty(
+                (3, cap), dtype=torch.int64, pin_memory=pin
+            )
+        return (
+            self._sync_verify_buf[:, :need],
+            self._sync_verify_pinned[:, :need],
+            self._sync_slot_done[:need],
+        )
+
+    def _ensure_stage_cap(self, bs: int) -> None:
+        if bs > self._stage_cap:
+            if self._graph_buffers_frozen:
+                raise RuntimeError(
+                    f"kv-canary: batch_size={bs} exceeds frozen CUDA-graph "
+                    f"state staging capacity={self._stage_cap}"
+                )
+            new_cap = max(bs, self._stage_cap * 2)
+            self._alloc_stage_buffers(new_cap)
+
+    def digest_scratch_bytes(self) -> int:
+        """Device bytes used for synchronous and asynchronous entry digests."""
+        return (
+            self._async_entry_scratch.numel() + self._sync_entry_scratch.numel()
+        ) * torch.int64.itemsize
+
+    def _get_entry_scratch(self, n_slots: int, *, sync: bool) -> torch.Tensor:
+        needed = max(1, int(n_slots) * self._entry_table.num_digest_chunks)
+        attr = "_sync_entry_scratch" if sync else "_async_entry_scratch"
+        buf = getattr(self, attr)
+        if int(buf.numel()) < needed:
+            if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"kv-canary: state scratch capacity ({buf.numel()} int64s) "
+                    f"exceeded during CUDA graph capture (need {needed})"
+                )
+            buf = torch.empty((needed,), dtype=torch.int64, device=self.device)
+            setattr(self, attr, buf)
+        return buf[:needed]
+
+    def attach_metrics_sink(self, sink: CanaryMetricsSink) -> None:
+        self._metrics_sink = sink
+
+    @property
+    def device_sealed_count(self) -> int:
+        """Exact device-side count of valid active slots sealed by the kernel."""
+        return int(self._sealed_counter.item())
+
+    @property
+    def device_verified_count(self) -> int:
+        """Exact device-side count of valid active slots verified by the kernel."""
+        return (
+            int(self._verified_counter.item())
+            if self._verified_counter is not None
+            else 0
+        )
+
+    @property
+    def async_outcomes(self) -> torch.Tensor:
+        """Device-side ``(num_sources, 3)`` int64 counts ``[verified, failed, skipped]``
+        accumulated by asynchronous ``verify_slots(..., sync=False)`` calls."""
+        return self._async_outcomes
+
+    def _materialize_last_sealed(self) -> None:
+        if (
+            self._last_sealed_working_slots is None
+            and self._last_sealed_req_indices is None
+            and self._last_sealed_raw is not None
+        ):
+            phys_slots, req_indices, post_tags = self._last_sealed_raw
+            num_record_slots = int(self.records.shape[0])
+            sealed_ok = (
+                (phys_slots > 0)
+                & (phys_slots < num_record_slots)
+                & (post_tags != 0)
+                & (post_tags != STATE_TAG_MISSING_EVIDENCE)
+            )
+            self._last_sealed_working_slots = torch.where(sealed_ok, phys_slots, 0)
+            self._last_sealed_req_indices = torch.where(sealed_ok, req_indices, 0)
+
+    @property
+    def last_sealed_working_slots(self) -> Optional[torch.Tensor]:
+        """Owned pre-snapshotted physical working state slots from the last seal."""
+        self._materialize_last_sealed()
+        return self._last_sealed_working_slots
+
+    @property
+    def last_sealed_req_indices(self) -> Optional[torch.Tensor]:
+        self._materialize_last_sealed()
+        return self._last_sealed_req_indices
+
+    @classmethod
+    def attach_static(
+        cls,
+        *,
+        mamba_pool: MambaPool,
+        mode: CanaryMode,
+        attn_tp_size: int = 1,
+        attn_tp_rank: int = 0,
+        pp_size: int = 1,
+        pp_rank: int = 0,
+        role: str = STATE_ROLE_MAMBA_SLOT,
+        state_layers: str = "all",
+        violation_log: Optional[ViolationLog] = None,
+        verified_counter: Optional[torch.Tensor] = None,
+        kernel_run_counter: Optional[torch.Tensor] = None,
+    ) -> StateCanaryManager:
+        all_entries = enumerate_mamba_pool_entries(mamba_pool)
+        policy = normalize_state_layers_policy(state_layers)
+        entries = select_state_entries(all_entries, policy)
+        shard_layout = build_state_shard_layout(
+            entries,
+            role=role,
+            attn_tp_size=attn_tp_size,
+            attn_tp_rank=attn_tp_rank,
+            pp_size=pp_size,
+            pp_rank=pp_rank,
+            layer_policy=policy,
+        )
+        device = entries[0].tensor.device
+        sibling = StaticStateCanarySlotState(
+            size=mamba_pool.size,
+            device=device,
+            wire_key=shard_layout.wire_key(),
+        )
+        mamba_pool.register_slot_state(sibling)
+        manager = cls(
+            records=sibling.records,
+            entries=entries,
+            shard_layout=shard_layout,
+            mode=mode,
+            violation_log=violation_log,
+            verified_counter=verified_counter,
+            kernel_run_counter=kernel_run_counter,
+            static_sibling=sibling,
+        )
+        logger.info(
+            "kv-canary state manager attached (static): role=%s entries=%d/%d "
+            "policy=%s slots=%d wire_key=%s",
+            role,
+            len(entries),
+            len(all_entries),
+            policy,
+            mamba_pool.size,
+            manager.wire_key,
+        )
+        return manager
+
+    def mark_init_finished(self) -> None:
+        self._init_finished = True
+        self._enable_graph_state_canary.fill_(1)
+
+    @property
+    def init_finished(self) -> bool:
+        return self._init_finished
+
+    def _as_contig_int64(self, t: torch.Tensor) -> torch.Tensor:
+        if t.device == self.device and t.dtype == torch.int64 and t.is_contiguous():
+            return t
+        return t.to(device=self.device, dtype=torch.int64).contiguous()
+
+    def _owned_int64(self, t: torch.Tensor) -> torch.Tensor:
+        if t.device != self.device or t.dtype != torch.int64:
+            return t.to(device=self.device, dtype=torch.int64)
+        return t.clone()
+
+    def seal_slots(
+        self,
+        slots: torch.Tensor,
+        expected_prefix_tags: torch.Tensor,
+        *,
+        source: str = "forward",
+    ) -> None:
+        """Compute XXH64 digests for ``slots`` and store ``(prefix_tag, digest)``.
+
+        Must be called ONLY after a genuine forward state write (or explicit
+        fake-transfer warmup), never on PD receive, CoW restore, or retraction
+        restore.
+        """
+        slots_dev = self._as_contig_int64(slots)
+        tags_dev = self._as_contig_int64(expected_prefix_tags)
+        n_slots = int(slots_dev.numel())
+        if n_slots == 0:
+            return
+        is_forward = source in ("forward_working", "forward_track")
+        seal_slot_done: Optional[torch.Tensor] = None
+        if is_forward and n_slots <= int(self._graph_slot_done.shape[1]):
+            seal_slot_done = self._graph_slot_done[1, :n_slots]
+        elif (not is_forward) and n_slots <= int(self._sync_slot_done.shape[0]):
+            seal_slot_done = self._sync_slot_done[:n_slots]
+        launch_state_canary_seal_kernel(
+            records=self.records,
+            slots=slots_dev,
+            expected_prefix_tags=tags_dev,
+            entry_table=self._entry_table,
+            shard_layout_hash=self.shard_layout_hash,
+            violation_ring=(
+                self._violation_log.violation_ring
+                if self._violation_log is not None
+                else None
+            ),
+            violation_write_index=(
+                self._violation_log.violation_write_index
+                if self._violation_log is not None
+                else None
+            ),
+            sealed_counter=self._sealed_counter,
+            entry_digests_scratch=self._get_entry_scratch(
+                n_slots, sync=(not is_forward)
+            ),
+            slot_done=seal_slot_done,
+        )
+        self.submitted_seals_by_source[source] += n_slots
+        if self._metrics_sink is not None:
+            self._metrics_sink.record_state_check(
+                source=source, kind="submitted", count=n_slots
+            )
+
+    def verify_slots(
+        self,
+        slots: torch.Tensor,
+        expected_prefix_tags: torch.Tensor,
+        *,
+        source: str,
+        sync: bool = True,
+        raise_on_failure: Optional[bool] = None,
+    ) -> list[StateCanaryFailure]:
+        """Strictly read-only verification of ``records[slots]`` and live state bytes."""
+        slots_dev = self._as_contig_int64(slots)
+        tags_dev = self._as_contig_int64(expected_prefix_tags)
+        n = int(slots_dev.numel())
+        if n == 0:
+            return []
+
+        if sync:
+            sync_dev, sync_pin, sync_slot_done = self._get_sync_verify_scratch(n)
+            out_fail: Optional[torch.Tensor] = sync_dev[0]
+            out_stored_tags: Optional[torch.Tensor] = sync_dev[1]
+            out_stored_digests: Optional[torch.Tensor] = sync_dev[2]
+            out_actual_digests: Optional[torch.Tensor] = sync_dev[3]
+            async_outcomes_row: Optional[torch.Tensor] = None
+        else:
+            sync_pin = None
+            sync_slot_done = (
+                self._graph_slot_done[0, :n]
+                if n <= int(self._graph_slot_done.shape[1])
+                else None
+            )
+            out_fail = None
+            out_stored_tags = None
+            out_stored_digests = None
+            out_actual_digests = None
+            src_idx = STATE_SOURCE_INDEX[normalize_state_source(source)]
+            async_outcomes_row = self._async_outcomes[src_idx]
+
+        # Synchronous calls return structured StateCanaryFailure objects and
+        # report directly under kind="state"; omit the shared GPU violation ring
+        # on sync=True so later ring polls do not count the same failure twice
+        # under kind="gpu_slot". Async calls rely on the shared ring exclusively.
+        use_ring = (not sync) and self._violation_log is not None
+        launch_state_canary_verify_kernel(
+            records=self.records,
+            slots=slots_dev,
+            expected_prefix_tags=tags_dev,
+            entry_table=self._entry_table,
+            shard_layout_hash=self.shard_layout_hash,
+            out_fail_bits=out_fail,
+            out_stored_tags=out_stored_tags,
+            out_stored_digests=out_stored_digests,
+            out_actual_digests=out_actual_digests,
+            violation_ring=(self._violation_log.violation_ring if use_ring else None),
+            violation_write_index=(
+                self._violation_log.violation_write_index if use_ring else None
+            ),
+            verified_counter=self._verified_counter,
+            kernel_run_counter=self._kernel_run_counter,
+            async_outcomes_row=async_outcomes_row,
+            kernel_kind=CanaryLaunchTag.STATE_VERIFY,
+            entry_digests_scratch=self._get_entry_scratch(n, sync=sync),
+            slot_done=sync_slot_done,
+        )
+        self.submitted_verifies_by_source[source] += n
+        if self._metrics_sink is not None:
+            self._metrics_sink.record_state_check(
+                source=source, kind="submitted", count=n
+            )
+        if not sync:
+            return []
+
+        if self._sync_verify_event is not None and sync_pin is not None:
+            sync_pin[0].copy_(out_fail, non_blocking=True)
+            sync_pin[1].copy_(slots_dev, non_blocking=True)
+            sync_pin[2].copy_(tags_dev, non_blocking=True)
+            self._sync_verify_event.record(torch.cuda.current_stream(self.device))
+            self._sync_verify_event.synchronize()
+            fail_list = sync_pin[0].tolist()
+            slots_list = sync_pin[1].tolist()
+            expected_list = sync_pin[2].tolist()
+        else:
+            fail_list = out_fail.detach().cpu().tolist()
+            slots_list = slots_dev.detach().cpu().tolist()
+            expected_list = tags_dev.detach().cpu().tolist()
+        num_slots = int(self.records.shape[0])
+
+        passed = 0
+        failed = 0
+        for s, t, f in zip(slots_list, expected_list, fail_list, strict=True):
+            active = 0 < s < num_slots and t != 0 and t != STATE_TAG_MISSING_EVIDENCE
+            if f != 0:
+                failed += 1
+            elif active:
+                passed += 1
+        skipped = n - passed - failed
+        if self._metrics_sink is not None:
+            if passed > 0:
+                self._metrics_sink.record_state_check(
+                    source=source, kind="verified", count=passed
+                )
+            if failed > 0:
+                self._metrics_sink.record_state_check(
+                    source=source, kind="failed", count=failed
+                )
+            if skipped > 0:
+                self._metrics_sink.record_state_check(
+                    source=source, kind="skipped", count=skipped
+                )
+
+        if not any(fail_list):
+            return []
+
+        stored_tags_list = out_stored_tags.detach().cpu().tolist()
+        stored_digests_list = out_stored_digests.detach().cpu().tolist()
+        actual_digests_list = out_actual_digests.detach().cpu().tolist()
+
+        failures: list[StateCanaryFailure] = []
+        for batch_index, (slot, fail_bits, s_tag, e_tag, s_dig, a_dig) in enumerate(
+            zip(
+                slots_list,
+                fail_list,
+                stored_tags_list,
+                expected_list,
+                stored_digests_list,
+                actual_digests_list,
+                strict=True,
+            )
+        ):
+            if fail_bits == 0:
+                continue
+            failures.append(
+                StateCanaryFailure(
+                    batch_index=batch_index,
+                    slot_idx=int(slot),
+                    fail_reason=FailReason(int(fail_bits)),
+                    stored_tag=int(s_tag),
+                    expected_tag=int(e_tag),
+                    stored_digest=int(s_dig),
+                    actual_digest=int(a_dig),
+                    source=source,
+                )
+            )
+        self.failure_count += len(failures)
+        if self._metrics_sink is not None and failures:
+            self._metrics_sink.record_violation(
+                runner="target", kind="state", count=len(failures)
+            )
+        messages = [f.format_message() for f in failures]
+        should_raise = (
+            self.mode is CanaryMode.RAISE
+            if raise_on_failure is None
+            else raise_on_failure
+        )
+        if should_raise:
+            raise StateCanaryError("\n".join(messages))
+        for msg in messages:
+            logger.warning(msg)
+        return failures
+
+    def verify_req_at_boundary(
+        self,
+        req: Req,
+        *,
+        slot: int | torch.Tensor,
+        boundary_len: int,
+        source: str,
+        require_verifiable: Optional[bool] = None,
+        raise_on_failure: Optional[bool] = None,
+    ) -> list[StateCanaryFailure]:
+        """Read-only boundary verification for one request against its CPU tokens."""
+        mandatory = (
+            self.mode is CanaryMode.RAISE
+            if require_verifiable is None
+            else require_verifiable
+        )
+        tag = compute_req_expected_prefix_tag(
+            req,
+            boundary_len=boundary_len,
+            role=self.role,
+            require_verifiable=mandatory,
+        )
+        if tag is None:
+            self.unverifiable_count += 1
+            return []
+        slot_tensor = (
+            slot.reshape(1).to(device=self.device, dtype=torch.int64)
+            if torch.is_tensor(slot)
+            else torch.tensor([int(slot)], dtype=torch.int64, device=self.device)
+        )
+        tag_tensor = torch.tensor([int(tag)], dtype=torch.int64, device=self.device)
+        return self.verify_slots(
+            slot_tensor,
+            tag_tensor,
+            source=source,
+            sync=True,
+            raise_on_failure=raise_on_failure,
+        )
+
+    def seal_req_at_boundary(
+        self,
+        req: Req,
+        *,
+        slot: int | torch.Tensor,
+        boundary_len: int,
+        source: str = "forward",
+        require_verifiable: Optional[bool] = None,
+    ) -> bool:
+        """Seal one request's state slot at ``boundary_len`` using CPU tokens."""
+        mandatory = (
+            self.mode is CanaryMode.RAISE
+            if require_verifiable is None
+            else require_verifiable
+        )
+        tag = compute_req_expected_prefix_tag(
+            req,
+            boundary_len=boundary_len,
+            role=self.role,
+            require_verifiable=mandatory,
+        )
+        if tag is None:
+            self.unverifiable_count += 1
+            return False
+        slot_tensor = (
+            slot.reshape(1).to(device=self.device, dtype=torch.int64)
+            if torch.is_tensor(slot)
+            else torch.tensor([int(slot)], dtype=torch.int64, device=self.device)
+        )
+        tag_tensor = torch.tensor([int(tag)], dtype=torch.int64, device=self.device)
+        self.seal_slots(slot_tensor, tag_tensor, source=source)
+        return True
+
+    def build_batch_info(self, batch: ScheduleBatch) -> StateCanaryBatchInfo:
+        """Snapshot per-req sharing domains and CPU-computable boundary tags."""
+        reqs = batch.reqs
+        bs = len(reqs)
+        domain_hashes: list[int] = []
+        unverifiable: list[bool] = []
+        req_pool_indices_list: list[Optional[int]] = []
+        pre_tags: list[int] = []
+        post_tags: list[int] = []
+        track_tags: Optional[list[int]] = None
+
+        is_extend = batch.forward_mode.is_extend()
+        is_decode = batch.forward_mode.is_decode()
+        track_mask_cpu = batch.mamba_prefill_track_mask_cpu if is_extend else None
+        has_track_mask = track_mask_cpu is not None and len(track_mask_cpu) >= bs
+        # Ordinary decode freezes the allocator-filtered mask at launch. Only a
+        # complete mask can rule out a checkpoint without reading device memory.
+        has_any_track = False if batch.mamba_track_mask is None else None
+        if has_track_mask:
+            has_any_track = any(track_mask_cpu[:bs])
+        elif is_decode and batch.decode_tracking is not None:
+            boundaries = batch.decode_tracking.boundaries
+            if boundaries is not None and len(boundaries.mask) == bs:
+                has_any_track = any(boundaries.mask)
+
+        # Decode derives working and checkpoint tags from the GPU labels.
+        if is_decode and self._graph_buffers_frozen:
+            all_default_domain = True
+            has_unverif_any = False
+            for req in reqs:
+                dom_hash, is_unverif = extract_req_sharing_domain(req)
+                domain_hashes.append(dom_hash)
+                unverifiable.append(is_unverif)
+                kv = getattr(req, "kv", None)
+                rpi = (
+                    getattr(kv, "req_pool_idx", None)
+                    if kv is not None
+                    else getattr(req, "req_pool_idx", None)
+                )
+                req_pool_indices_list.append(int(rpi) if rpi is not None else None)
+                if dom_hash != _DEFAULT_SHARING_DOMAIN_HASH:
+                    all_default_domain = False
+                if is_unverif:
+                    if self.mode is CanaryMode.RAISE:
+                        raise StateCanaryUnverifiableError(
+                            f"kv-canary: request rid={getattr(req, 'rid', '?')} uses "
+                            "raw input_embeds under mandatory state canary mode"
+                        )
+                    self.unverifiable_count += 1
+                    has_unverif_any = True
+            zeros = [0] * bs
+            has_active = (not has_unverif_any) or (not all(unverifiable))
+            return StateCanaryBatchInfo(
+                batch_size=bs,
+                domain_hashes_list=domain_hashes,
+                unverifiable_list=unverifiable,
+                req_pool_indices_list=req_pool_indices_list,
+                pre_tags_list=zeros,
+                post_tags_list=zeros,
+                track_tags_list=None,
+                all_default_domain=all_default_domain,
+                has_unverifiable=has_unverif_any,
+                has_missing_pre=has_active,
+                all_missing_pre=has_active,
+                has_missing_post=has_active,
+                all_missing_post=has_active,
+                has_missing_track=True,
+                has_any_track=has_any_track,
+            )
+
+        seq_lens_cpu = (
+            batch.seq_lens_cpu.tolist() if batch.seq_lens_cpu is not None else [0] * bs
+        )
+        extend_prefix_lens = None
+        if is_extend:
+            prefix_lens_attr = getattr(batch, "prefix_lens", None)
+            if prefix_lens_attr is not None:
+                extend_prefix_lens = prefix_lens_attr
+            else:
+                extend_prefix_lens = getattr(batch, "extend_prefix_lens", None)
+        if has_track_mask:
+            track_tags = []
+
+        all_default_domain = True
+        for i, req in enumerate(reqs):
+            dom_hash, is_unverif = extract_req_sharing_domain(req)
+            domain_hashes.append(dom_hash)
+            unverifiable.append(is_unverif)
+            kv = getattr(req, "kv", None)
+            rpi = (
+                getattr(kv, "req_pool_idx", None)
+                if kv is not None
+                else getattr(req, "req_pool_idx", None)
+            )
+            req_pool_indices_list.append(int(rpi) if rpi is not None else None)
+            if dom_hash != _DEFAULT_SHARING_DOMAIN_HASH:
+                all_default_domain = False
+            if is_unverif:
+                if self.mode is CanaryMode.RAISE:
+                    raise StateCanaryUnverifiableError(
+                        f"kv-canary: request rid={getattr(req, 'rid', '?')} uses "
+                        "raw input_embeds under mandatory state canary mode"
+                    )
+                self.unverifiable_count += 1
+                pre_tags.append(0)
+                post_tags.append(0)
+                if track_tags is not None:
+                    track_tags.append(0)
+                continue
+
+            avail_tokens = len(req.origin_input_ids) + len(req.output_ids)
+            seq_end = int(seq_lens_cpu[i]) if i < len(seq_lens_cpu) else 0
+            if is_extend:
+                pre_len = (
+                    int(extend_prefix_lens[i])
+                    if extend_prefix_lens is not None and i < len(extend_prefix_lens)
+                    else 0
+                )
+            elif is_decode:
+                pre_len = max(0, seq_end - 1)
+            else:
+                pre_len = 0
+
+            pre_tags.append(
+                self._try_cpu_tag(req, pre_len, dom_hash, avail_tokens)
+                if pre_len > 0
+                else 0
+            )
+            # Advance req.canary_prefix monotonically: when an extend request
+            # checkpoints an intermediate boundary (0 < track_boundary < seq_end),
+            # evaluate track_boundary BEFORE seq_end so ExpectedPrefix never
+            # rewinds and re-hashes [0, track_boundary) + [track_boundary, seq_end).
+            track_boundary = 0
+            if track_tags is not None and track_mask_cpu[i]:
+                track_boundary = (
+                    int(req.kv.mamba_last_track_seqlen)
+                    if is_extend and req.kv.mamba_last_track_seqlen is not None
+                    else seq_end
+                )
+            if track_tags is not None and 0 < track_boundary < seq_end:
+                t_tag = self._try_cpu_tag(req, track_boundary, dom_hash, avail_tokens)
+                p_tag = (
+                    self._try_cpu_tag(req, seq_end, dom_hash, avail_tokens)
+                    if seq_end > 0
+                    else 0
+                )
+                post_tags.append(p_tag)
+                track_tags.append(t_tag)
+            else:
+                p_tag = (
+                    self._try_cpu_tag(req, seq_end, dom_hash, avail_tokens)
+                    if seq_end > 0
+                    else 0
+                )
+                post_tags.append(p_tag)
+                if track_tags is not None:
+                    if track_boundary == seq_end:
+                        track_tags.append(p_tag)
+                    elif track_boundary > 0:
+                        track_tags.append(
+                            self._try_cpu_tag(
+                                req, track_boundary, dom_hash, avail_tokens
+                            )
+                        )
+                    else:
+                        track_tags.append(0)
+
+        has_unverif_any = any(unverifiable)
+        has_missing_pre = any(
+            (not u) and (t == 0) for u, t in zip(unverifiable, pre_tags, strict=True)
+        )
+        all_missing_pre = has_missing_pre and all(
+            u or (t == 0) for u, t in zip(unverifiable, pre_tags, strict=True)
+        )
+        has_missing_post = any(
+            (not u) and (t == 0) for u, t in zip(unverifiable, post_tags, strict=True)
+        )
+        all_missing_post = has_missing_post and all(
+            u or (t == 0) for u, t in zip(unverifiable, post_tags, strict=True)
+        )
+        has_missing_track = (
+            False
+            if (has_track_mask and not has_any_track)
+            else (
+                True
+                if track_tags is None
+                else any(
+                    (not u) and (t == 0)
+                    for u, t in zip(unverifiable, track_tags, strict=True)
+                )
+            )
+        )
+        return StateCanaryBatchInfo(
+            batch_size=bs,
+            domain_hashes_list=domain_hashes,
+            unverifiable_list=unverifiable,
+            req_pool_indices_list=req_pool_indices_list,
+            pre_tags_list=pre_tags,
+            post_tags_list=post_tags,
+            track_tags_list=track_tags,
+            all_default_domain=all_default_domain,
+            has_unverifiable=has_unverif_any,
+            has_missing_pre=has_missing_pre,
+            all_missing_pre=all_missing_pre,
+            has_missing_post=has_missing_post,
+            all_missing_post=all_missing_post,
+            has_missing_track=has_missing_track,
+            has_any_track=has_any_track,
+        )
+
+    def _try_cpu_tag(
+        self, req: Req, boundary_len: int, domain_hash: int, avail_tokens: int
+    ) -> int:
+        if boundary_len <= 0 or boundary_len > avail_tokens:
+            return 0
+        prefix = getattr(req, "canary_prefix", None)
+        if prefix is None:
+            prefix = ExpectedPrefix()
+            if hasattr(req, "canary_prefix"):
+                req.canary_prefix = prefix
+        chain_hash = prefix.through(req.origin_input_ids, req.output_ids, boundary_len)
+        if chain_hash is None:
+            return 0
+        return compute_state_prefix_tag(
+            chain_hash=chain_hash,
+            seq_len=boundary_len,
+            domain_hash=domain_hash,
+            role_hash=self.role_hash,
+        )
+
+    def _physical_state_slots(
+        self,
+        logical_slots: torch.Tensor,
+        *,
+        req_to_token_pool,
+        runner_ids=None,
+    ) -> torch.Tensor:
+        if runner_ids is not None and hasattr(req_to_token_pool, "state_sub_pool"):
+            return (
+                runner_ids.state_ids(req_to_token_pool.state_sub_pool)
+                .ids(logical_slots)
+                .to(torch.int64)
+            )
+        return logical_slots.to(torch.int64)
+
+    def _gather_boundary_kv_slots(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        boundary_lens: torch.Tensor,
+        active_mask: torch.Tensor,
+        req_to_token_pool,
+    ) -> torch.Tensor:
+        table = req_to_token_pool.req_to_token
+        max_req = int(table.shape[0]) - 1
+        max_col = int(table.shape[1]) - 1
+        safe_req = torch.where(
+            active_mask,
+            req_pool_indices.clamp(min=0, max=max_req),
+            torch.zeros_like(req_pool_indices),
+        )
+        safe_pos = torch.where(
+            active_mask,
+            (boundary_lens - 1).clamp(min=0, max=max_col),
+            torch.zeros_like(boundary_lens),
+        )
+        raw = table[safe_req, safe_pos].to(torch.int64)
+        in_bounds = (
+            active_mask
+            & (req_pool_indices > 0)
+            & (req_pool_indices <= max_req)
+            & (boundary_lens > 0)
+            & (boundary_lens <= max_col + 1)
+        )
+        return torch.where(in_bounds, raw, torch.zeros_like(raw))
+
+    def _derive_tags_from_slots(
+        self,
+        *,
+        kv_slots: torch.Tensor,
+        boundary_lens: torch.Tensor,
+        domain_hashes: torch.Tensor,
+        active_mask: torch.Tensor,
+        full_band_labels: torch.Tensor,
+    ) -> torch.Tensor:
+        bs = int(kv_slots.numel())
+        out_tags = torch.zeros(bs, dtype=torch.int64, device=self.device)
+        if bs == 0:
+            return out_tags
+        launch_state_canary_derive_tags_from_labels_kernel(
+            canary_buf=full_band_labels,
+            kv_slots=kv_slots.to(torch.int64),
+            seq_lens=boundary_lens.to(torch.int64),
+            domain_hashes=domain_hashes.to(torch.int64),
+            active_mask=active_mask.to(torch.bool),
+            role_hash=self.role_hash,
+            out_tags=out_tags,
+        )
+        return out_tags
+
+    def _derive_tags_from_full_labels(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        boundary_lens: torch.Tensor,
+        domain_hashes: torch.Tensor,
+        active_mask: torch.Tensor,
+        req_to_token_pool,
+        full_band_labels: torch.Tensor,
+    ) -> torch.Tensor:
+        kv_slots = self._gather_boundary_kv_slots(
+            req_pool_indices=req_pool_indices,
+            boundary_lens=boundary_lens,
+            active_mask=active_mask,
+            req_to_token_pool=req_to_token_pool,
+        )
+        return self._derive_tags_from_slots(
+            kv_slots=kv_slots,
+            boundary_lens=boundary_lens,
+            domain_hashes=domain_hashes,
+            active_mask=active_mask,
+            full_band_labels=full_band_labels,
+        )
+
+    def _snapshot_post_kv_slots(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        bs: int,
+        req_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        active_mask: torch.Tensor,
+        req_to_token_pool,
+    ) -> Optional[torch.Tensor]:
+        if not forward_batch.forward_mode.is_extend():
+            out_loc = getattr(forward_batch, "out_cache_loc", None)
+            if out_loc is not None and int(out_loc.numel()) >= bs:
+                return self._owned_int64(out_loc[:bs])
+        return self._gather_boundary_kv_slots(
+            req_pool_indices=req_indices,
+            boundary_lens=seq_lens,
+            active_mask=active_mask,
+            req_to_token_pool=req_to_token_pool,
+        )
+
+    def _compute_track_lens(
+        self, forward_batch: ForwardBatch, *, bs: int, seq_lens: torch.Tensor
+    ) -> torch.Tensor:
+        if forward_batch.forward_mode.is_extend():
+            aligned = forward_batch.mamba_track_aligned_lens()
+            if aligned is not None and forward_batch.extend_prefix_lens is not None:
+                return forward_batch.extend_prefix_lens[:bs].to(torch.int64) + aligned[
+                    :bs
+                ].to(torch.int64)
+            return torch.zeros(bs, dtype=torch.int64, device=self.device)
+        return seq_lens
+
+    def verify_before_forward(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        req_to_token_pool,
+        runner_ids=None,
+        full_band_labels: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Async GPU read-only verification before ``model.forward`` consumes state.
+
+        Snapshots all scheduler-shared state slot indices and any needed boundary
+        KV slots before ``shared_read_done`` can release shared tables."""
+        self._prepared_forward = None
+        self._last_sealed_working_slots = None
+        self._last_sealed_req_indices = None
+        self._last_sealed_raw = None
+        if (
+            not self._init_finished
+            or forward_batch.forward_mode.is_idle()
+            or forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            return
+        info: Optional[StateCanaryBatchInfo] = getattr(
+            forward_batch, "state_canary_batch_info", None
+        )
+        if info is None or info.batch_size <= 0:
+            return
+        bs = min(int(forward_batch.batch_size), info.batch_size)
+        if bs <= 0:
+            return
+
+        full_slice = bs == info.batch_size
+        has_unverif = (
+            info.has_unverifiable
+            if full_slice and info.has_unverifiable is not None
+            else bool(info.unverifiable_mask_cpu[:bs].any().item())
+        )
+        cpu_missing_pre = (
+            info.has_missing_pre
+            if full_slice and info.has_missing_pre is not None
+            else bool(
+                ((info.pre_tags_cpu[:bs] == 0) & (~info.unverifiable_mask_cpu[:bs]))
+                .any()
+                .item()
+            )
+        )
+        cpu_missing_post = (
+            info.has_missing_post
+            if full_slice and info.has_missing_post is not None
+            else bool(
+                ((info.post_tags_cpu[:bs] == 0) & (~info.unverifiable_mask_cpu[:bs]))
+                .any()
+                .item()
+            )
+        )
+        all_missing_pre = (
+            info.all_missing_pre
+            if full_slice and info.all_missing_pre is not None
+            else (
+                cpu_missing_pre
+                and bool(
+                    (info.unverifiable_mask_cpu[:bs] | (info.pre_tags_cpu[:bs] == 0))
+                    .all()
+                    .item()
+                )
+            )
+        )
+        all_missing_post = (
+            info.all_missing_post
+            if full_slice and info.all_missing_post is not None
+            else (
+                cpu_missing_post
+                and bool(
+                    (info.unverifiable_mask_cpu[:bs] | (info.post_tags_cpu[:bs] == 0))
+                    .all()
+                    .item()
+                )
+            )
+        )
+
+        # Skip track snapshotting and forward_track sealing completely when CPU
+        # already knows no request in this batch is writing a track checkpoint.
+        track_indices = getattr(forward_batch, "mamba_track_indices", None)
+        track_mask = getattr(forward_batch, "mamba_track_mask", None)
+        has_any_track = (
+            track_mask is not None
+            and track_indices is not None
+            and (info.has_any_track is not False)
+        )
+
+        # Fused CUDA fast path: replaces ~25 eager PyTorch micro-kernels and
+        # pageable H2D copies with ONE pinned async H2D copy + ONE 1-CTA kernel.
+        req_to_mamba_map = getattr(
+            req_to_token_pool, "req_index_to_mamba_index_mapping", None
+        )
+        req_to_token_tbl = getattr(req_to_token_pool, "req_to_token", None)
+        if (
+            self.device.type == "cuda"
+            and req_to_mamba_map is not None
+            and req_to_token_tbl is not None
+            and not has_any_track
+        ):
+            self._ensure_stage_cap(bs)
+            need_dom = (cpu_missing_pre or cpu_missing_post) and (
+                full_band_labels is not None
+            )
+            need_cpu_pre = not all_missing_pre
+            n_stage_rows = (
+                3 if has_unverif else (2 if need_cpu_pre else (1 if need_dom else 0))
+            )
+            if n_stage_rows > 0:
+                ring_slot = self._acquire_stage()
+                pnp = self._pinned_ring_np[ring_slot]
+                if need_dom:
+                    if info.domain_hashes_list is not None:
+                        pnp[0, :bs] = info.domain_hashes_list[:bs]
+                    else:
+                        self._pinned_ring[ring_slot, 0, :bs].copy_(
+                            info.domain_hashes_cpu[:bs]
+                        )
+                if need_cpu_pre:
+                    if info.pre_tags_list is not None:
+                        pnp[1, :bs] = info.pre_tags_list[:bs]
+                    else:
+                        self._pinned_ring[ring_slot, 1, :bs].copy_(
+                            info.pre_tags_cpu[:bs]
+                        )
+                if has_unverif:
+                    if info.unverifiable_list is not None:
+                        pnp[2, :bs] = [
+                            1 if u else 0 for u in info.unverifiable_list[:bs]
+                        ]
+                    else:
+                        self._pinned_ring[ring_slot, 2, :bs].copy_(
+                            info.unverifiable_mask_cpu[:bs].to(torch.int64)
+                        )
+                self._copy_stage(
+                    ring_slot,
+                    self._dev_stage[:n_stage_rows, :bs],
+                    self._pinned_ring[ring_slot, :n_stage_rows, :bs],
+                )
+
+            state_id_v2p = None
+            if runner_ids is not None and hasattr(req_to_token_pool, "state_sub_pool"):
+                sp = runner_ids.state_ids(req_to_token_pool.state_sub_pool)
+                state_id_v2p = getattr(sp, "read_v2p", None)
+
+            is_ext = bool(forward_batch.forward_mode.is_extend())
+            out_req = self._work_req_indices[:bs]
+            out_phys = self._work_phys_slots[:bs]
+            out_pre = self._work_pre_tags[:bs]
+            out_post_kv = self._work_post_kv_slots[:bs]
+            out_sl = self._work_seq_lens[:bs]
+            out_act = self._work_active_mask[:bs]
+            dom_dev = self._dev_stage[0, :bs] if need_dom else None
+            cpu_pre_dev = self._dev_stage[1, :bs] if need_cpu_pre else None
+            unv_dev = self._dev_stage[2, :bs] if has_unverif else None
+
+            launch_state_canary_prepare_forward_kernel(
+                req_pool_indices=forward_batch.req_pool_indices[:bs],
+                req_to_mamba=req_to_mamba_map,
+                state_id_v2p=state_id_v2p,
+                req_to_token=req_to_token_tbl,
+                seq_lens=(
+                    forward_batch.seq_lens[:bs]
+                    if getattr(forward_batch, "seq_lens", None) is not None
+                    else None
+                ),
+                extend_prefix_lens=(
+                    forward_batch.extend_prefix_lens[:bs]
+                    if is_ext and forward_batch.extend_prefix_lens is not None
+                    else None
+                ),
+                out_cache_loc=(
+                    forward_batch.out_cache_loc
+                    if (
+                        not is_ext
+                        and getattr(forward_batch, "out_cache_loc", None) is not None
+                    )
+                    else None
+                ),
+                canary_buf=full_band_labels,
+                domain_hashes=dom_dev,
+                cpu_pre_tags=cpu_pre_dev,
+                unverif_mask=unv_dev,
+                is_extend=is_ext,
+                cpu_missing_pre=cpu_missing_pre,
+                need_post_kv_slots=bool(
+                    cpu_missing_post and full_band_labels is not None
+                ),
+                role_hash=self.role_hash,
+                out_req_indices=out_req,
+                out_phys_slots=out_phys,
+                out_pre_tags=out_pre,
+                out_post_kv_slots=out_post_kv,
+                out_seq_lens=out_sl,
+                out_active_mask=out_act,
+            )
+
+            self._prepared_forward = _PreparedStateForward(
+                batch_id=id(forward_batch),
+                bs=bs,
+                req_indices=out_req,
+                phys_slots=out_phys,
+                active_req=out_act,
+                track_phys=None,
+                post_kv_slots=out_post_kv
+                if (cpu_missing_post and full_band_labels is not None)
+                else None,
+                track_kv_slots=None,
+                domain_dev=dom_dev,
+                seq_lens=out_sl,
+                cpu_missing_post=cpu_missing_post,
+                all_missing_post=all_missing_post,
+                cpu_missing_track=False,
+                has_any_track=False,
+                fast_path=True,
+            )
+            source = "cow_or_extend_pre_forward" if is_ext else "decode_pre_forward"
+            self.verify_slots(out_phys, out_pre, source=source, sync=False)
+            return
+
+        req_indices = self._owned_int64(forward_batch.req_pool_indices[:bs])
+        logical_slots = req_to_token_pool.get_mamba_indices(req_indices)
+        phys_slots = self._owned_int64(
+            self._physical_state_slots(
+                logical_slots,
+                req_to_token_pool=req_to_token_pool,
+                runner_ids=runner_ids,
+            )
+        )
+        if has_unverif:
+            unverif = info.unverifiable_mask_cpu[:bs].to(
+                device=self.device, non_blocking=True
+            )
+            active_req = (req_indices > 0) & (~unverif)
+        else:
+            active_req = req_indices > 0
+
+        # Pre-snapshot track slots and any boundary KV slots needed by
+        # seal_after_forward before shared_read_done fires.
+        track_phys = (
+            self._owned_int64(
+                self._physical_state_slots(
+                    track_indices[:bs],
+                    req_to_token_pool=req_to_token_pool,
+                    runner_ids=runner_ids,
+                )
+            )
+            if has_any_track
+            else None
+        )
+        cpu_missing_track = False
+        if track_phys is not None:
+            if info.track_tags_cpu is None:
+                cpu_missing_track = True
+            elif full_slice and info.has_missing_track is not None:
+                cpu_missing_track = info.has_missing_track
+            else:
+                cpu_missing_track = bool(
+                    (
+                        (info.track_tags_cpu[:bs] == 0)
+                        & (~info.unverifiable_mask_cpu[:bs])
+                    )
+                    .any()
+                    .item()
+                )
+
+        need_any_gpu_derive = cpu_missing_pre or cpu_missing_post or cpu_missing_track
+        seq_lens = (
+            forward_batch.seq_lens[:bs].to(torch.int64) if need_any_gpu_derive else None
+        )
+        domain_dev = (
+            info.domain_hashes_cpu[:bs].to(device=self.device, non_blocking=True)
+            if need_any_gpu_derive and full_band_labels is not None
+            else None
+        )
+
+        post_kv_slots = (
+            self._snapshot_post_kv_slots(
+                forward_batch,
+                bs=bs,
+                req_indices=req_indices,
+                seq_lens=seq_lens,
+                active_mask=active_req & (seq_lens > 0),
+                req_to_token_pool=req_to_token_pool,
+            )
+            if cpu_missing_post
+            and full_band_labels is not None
+            and seq_lens is not None
+            else None
+        )
+        track_kv_slots = None
+        if (
+            track_phys is not None
+            and cpu_missing_track
+            and full_band_labels is not None
+            and seq_lens is not None
+        ):
+            track_lens = self._compute_track_lens(
+                forward_batch, bs=bs, seq_lens=seq_lens
+            )
+            track_kv_slots = self._snapshot_post_kv_slots(
+                forward_batch,
+                bs=bs,
+                req_indices=req_indices,
+                seq_lens=track_lens,
+                active_mask=active_req
+                & track_mask[:bs].to(torch.bool)
+                & (track_lens > 0),
+                req_to_token_pool=req_to_token_pool,
+            )
+
+        self._prepared_forward = _PreparedStateForward(
+            batch_id=id(forward_batch),
+            bs=bs,
+            req_indices=req_indices,
+            phys_slots=phys_slots,
+            active_req=active_req,
+            track_phys=track_phys,
+            post_kv_slots=post_kv_slots,
+            track_kv_slots=track_kv_slots,
+            domain_dev=domain_dev,
+            seq_lens=seq_lens,
+            cpu_missing_post=cpu_missing_post,
+            all_missing_post=all_missing_post,
+            cpu_missing_track=cpu_missing_track,
+            has_any_track=has_any_track,
+            fast_path=False,
+        )
+
+        tags = info.pre_tags_cpu[:bs].to(device=self.device, non_blocking=True)
+        # Fallback to full-band KV labels only when CPU tags do not already cover
+        # every active lane. Never index req_to_token when CPU tags suffice.
+        if cpu_missing_pre:
+            if forward_batch.forward_mode.is_extend():
+                pre_lens = (
+                    forward_batch.extend_prefix_lens[:bs].to(torch.int64)
+                    if forward_batch.extend_prefix_lens is not None
+                    else torch.zeros(bs, dtype=torch.int64, device=self.device)
+                )
+            else:
+                assert seq_lens is not None
+                pre_lens = (seq_lens - 1).clamp(min=0)
+            need_gpu = (tags == 0) & (pre_lens > 0) & active_req
+            if full_band_labels is not None and domain_dev is not None:
+                gpu_tags = self._derive_tags_from_full_labels(
+                    req_pool_indices=req_indices,
+                    boundary_lens=pre_lens,
+                    domain_hashes=domain_dev,
+                    active_mask=need_gpu,
+                    req_to_token_pool=req_to_token_pool,
+                    full_band_labels=full_band_labels,
+                )
+                tags = torch.where(need_gpu, gpu_tags, tags)
+            else:
+                tags = torch.where(need_gpu, STATE_TAG_MISSING_EVIDENCE, tags)
+
+        tags = torch.where(active_req, tags, 0)
+        source = (
+            "cow_or_extend_pre_forward"
+            if forward_batch.forward_mode.is_extend()
+            else "decode_pre_forward"
+        )
+        # Asynchronous on forward_stream; violations drain through ViolationLog.
+        self.verify_slots(phys_slots, tags, source=source, sync=False)
+
+    def seal_after_forward(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        req_to_token_pool,
+        runner_ids=None,
+        full_band_labels: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Seal working slots and tracked ping-pong checkpoint slots after forward.
+
+        Reuses the owned slot snapshot captured by ``verify_before_forward`` so
+        post-forward sealing never re-reads scheduler-shared tables."""
+        prepared = self._prepared_forward
+        self._prepared_forward = None
+        self._last_sealed_working_slots = None
+        self._last_sealed_req_indices = None
+        self._last_sealed_raw = None
+        if (
+            not self._init_finished
+            or forward_batch.forward_mode.is_idle()
+            or forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            return
+        info: Optional[StateCanaryBatchInfo] = getattr(
+            forward_batch, "state_canary_batch_info", None
+        )
+        if info is None or info.batch_size <= 0:
+            return
+        bs = min(int(forward_batch.batch_size), info.batch_size)
+        if bs <= 0:
+            return
+
+        if prepared is None or prepared.batch_id != id(forward_batch):
+            logger.warning(
+                "kv-canary: skipping state seal for role=%s without matching "
+                "pre-forward snapshot (post-forward shared-table reads forbidden)",
+                self.role,
+            )
+            return
+        req_indices = prepared.req_indices
+        phys_slots = prepared.phys_slots
+        active_req = prepared.active_req
+        domain_dev = prepared.domain_dev
+        seq_lens = prepared.seq_lens
+
+        if (
+            prepared.all_missing_post
+            and prepared.post_kv_slots is not None
+            and full_band_labels is not None
+            and domain_dev is not None
+            and seq_lens is not None
+        ):
+            if prepared.fast_path:
+                post_tags = self._work_post_tags[:bs]
+                launch_state_canary_derive_tags_from_labels_kernel(
+                    canary_buf=full_band_labels,
+                    kv_slots=prepared.post_kv_slots,
+                    seq_lens=seq_lens,
+                    domain_hashes=domain_dev,
+                    active_mask=active_req,
+                    role_hash=self.role_hash,
+                    out_tags=post_tags,
+                )
+            else:
+                post_tags = self._derive_tags_from_slots(
+                    kv_slots=prepared.post_kv_slots,
+                    boundary_lens=seq_lens,
+                    domain_hashes=domain_dev,
+                    active_mask=active_req & (seq_lens > 0),
+                    full_band_labels=full_band_labels,
+                )
+        else:
+            active_bool = (
+                active_req.to(torch.bool)
+                if active_req.dtype != torch.bool
+                else active_req
+            )
+            if prepared.fast_path and info.post_tags_list is not None:
+                ring_slot = self._acquire_stage()
+                self._pinned_ring_np[ring_slot, 1, :bs] = info.post_tags_list[:bs]
+                post_tags = self._work_post_tags[:bs]
+                self._copy_stage(
+                    ring_slot, post_tags, self._pinned_ring[ring_slot, 1, :bs]
+                )
+            else:
+                post_tags = info.post_tags_cpu[:bs].to(
+                    device=self.device, non_blocking=True
+                )
+            if prepared.cpu_missing_post:
+                if seq_lens is None:
+                    seq_lens = forward_batch.seq_lens[:bs].to(torch.int64)
+                need_gpu = (post_tags == 0) & (seq_lens > 0) & active_bool
+                if prepared.post_kv_slots is not None and full_band_labels is not None:
+                    if domain_dev is None:
+                        domain_dev = info.domain_hashes_cpu[:bs].to(
+                            device=self.device, non_blocking=True
+                        )
+                    gpu_tags = self._derive_tags_from_slots(
+                        kv_slots=prepared.post_kv_slots,
+                        boundary_lens=seq_lens,
+                        domain_hashes=domain_dev,
+                        active_mask=need_gpu,
+                        full_band_labels=full_band_labels,
+                    )
+                    post_tags = torch.where(need_gpu, gpu_tags, post_tags)
+                else:
+                    post_tags = torch.where(
+                        need_gpu, STATE_TAG_MISSING_EVIDENCE, post_tags
+                    )
+            post_tags = torch.where(active_bool, post_tags, 0)
+
+        self.seal_slots(phys_slots, post_tags, source="forward_working")
+        self._last_sealed_raw = (phys_slots, req_indices, post_tags)
+
+        # Also seal any extra-buffer ping-pong checkpoint slots written by this forward.
+        if not prepared.has_any_track or prepared.track_phys is None:
+            return
+        track_mask = getattr(forward_batch, "mamba_track_mask", None)
+        track_indices = getattr(forward_batch, "mamba_track_indices", None)
+        if track_mask is not None and track_indices is not None:
+            mask_bs = track_mask[:bs].to(torch.bool) & active_req
+            track_phys = prepared.track_phys
+            if info.track_tags_cpu is not None:
+                track_tags = info.track_tags_cpu[:bs].to(
+                    device=self.device, non_blocking=True
+                )
+            else:
+                track_tags = torch.zeros(bs, dtype=torch.int64, device=self.device)
+            if prepared.cpu_missing_track:
+                if seq_lens is None:
+                    seq_lens = forward_batch.seq_lens[:bs].to(torch.int64)
+                track_lens = self._compute_track_lens(
+                    forward_batch, bs=bs, seq_lens=seq_lens
+                )
+                need_gpu_track = (track_tags == 0) & mask_bs & (track_lens > 0)
+                if prepared.track_kv_slots is not None and full_band_labels is not None:
+                    if domain_dev is None:
+                        domain_dev = info.domain_hashes_cpu[:bs].to(
+                            device=self.device, non_blocking=True
+                        )
+                    gpu_track_tags = self._derive_tags_from_slots(
+                        kv_slots=prepared.track_kv_slots,
+                        boundary_lens=track_lens,
+                        domain_hashes=domain_dev,
+                        active_mask=need_gpu_track,
+                        full_band_labels=full_band_labels,
+                    )
+                    track_tags = torch.where(need_gpu_track, gpu_track_tags, track_tags)
+                else:
+                    track_tags = torch.where(
+                        need_gpu_track, STATE_TAG_MISSING_EVIDENCE, track_tags
+                    )
+            track_tags = torch.where(mask_bs, track_tags, 0)
+            self.seal_slots(track_phys, track_tags, source="forward_track")
+
+    def snapshot_stats(self) -> dict[str, Any]:
+        return {
+            "role": self.role,
+            "wire_key": self.wire_key,
+            "num_entries": len(self.entries),
+            "sealed_by_source": dict(self.submitted_seals_by_source),
+            "verified_by_source": dict(self.submitted_verifies_by_source),
+            "unverifiable_count": self.unverifiable_count,
+            "failure_count": self.failure_count,
+        }

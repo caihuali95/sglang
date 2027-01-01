@@ -13,6 +13,12 @@ logger = logging.getLogger(__name__)
 
 _WRITE_BITS = FailReason.WRITE_TOKEN_MISMATCH | FailReason.WRITE_POSITION_MISMATCH
 _TOKEN_BITS = FailReason.WRITE_TOKEN_MISMATCH | FailReason.VERIFY_TOKEN_MISMATCH
+_STATE_BITS = (
+    FailReason.STATE_MISSING
+    | FailReason.STATE_PREFIX_MISMATCH
+    | FailReason.STATE_DIGEST_MISMATCH
+    | FailReason.STATE_INVALID_SLOT
+)
 
 
 def _reason_label(bit: FailReason) -> str:
@@ -107,6 +113,8 @@ class ViolationReporter:
 
 
 def _canary_kind_label(tag: CanaryLaunchTag) -> str:
+    if tag is CanaryLaunchTag.STATE_VERIFY:
+        return "state_verify"
     name_lower = tag.name.lower()
     if is_sweep_tag(tag):
         return name_lower
@@ -179,6 +187,15 @@ def _format_violation(
         body = [f"  address: current slot={slot_idx} predecessor slot={expected_aux}"]
     elif bits_int & FailReason.WRITE_ROW_UNBOUND:
         body = ["  address: write destination or predecessor unavailable"]
+    elif bits_int & int(_STATE_BITS):
+        stored_tag = int(stored_token) & u64_mask
+        expected_tag = int(expected_token) & u64_mask
+        stored_digest = int(stored_chain_hash) & u64_mask
+        actual_digest = int(expected_aux) & u64_mask
+        body = [
+            f"  stored:   prefix_tag={stored_tag:#018x} digest={stored_digest:#018x}",
+            f"  expected: prefix_tag={expected_tag:#018x} digest={actual_digest:#018x}",
+        ]
     elif is_write:
         running_prev_hash = int(stored_chain_hash) & u64_mask
         body = [

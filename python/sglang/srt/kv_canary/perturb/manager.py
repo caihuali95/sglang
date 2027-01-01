@@ -8,12 +8,14 @@ from sglang.srt.kv_canary.perturb import (
     real_kv_unused_cache,
     real_kv_used,
     req_to_token,
+    state_post_forward,
 )
 from sglang.srt.kv_canary.perturb.config import PerturbConfig, TargetGroupKind
 from sglang.srt.kv_canary.perturb.utils import WarmupGate
 from sglang.srt.kv_canary.storage.api import CanaryBand
 
 if TYPE_CHECKING:
+    from sglang.srt.kv_canary.state_canary import StateCanaryManager
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -37,12 +39,16 @@ class PerturbManager:
         self._swa_window_size = swa_window_size
         self._sweep_interval = sweep_interval
         self._radix_cache: Optional[BasePrefixCache] = None
+        self._state_canary: Optional[StateCanaryManager] = None
         self._warmup_gate = WarmupGate(
             config=config, outer_step_counter_getter=outer_step_counter_getter
         )
 
     def attach_radix_cache(self, radix_cache: BasePrefixCache) -> None:
         self._radix_cache = radix_cache
+
+    def attach_state_canary(self, state_canary: StateCanaryManager) -> None:
+        self._state_canary = state_canary
 
     @property
     def reads_window_table_after_forward(self) -> bool:
@@ -67,6 +73,17 @@ class PerturbManager:
         maybe_inaccurate_forward_batch: Optional[ForwardBatch],
     ) -> None:
         self.perturb_real_kv_post_forward(maybe_inaccurate_forward_batch)
+        self.perturb_state_post_forward(maybe_inaccurate_forward_batch)
+
+    def perturb_state_post_forward(
+        self, maybe_inaccurate_forward_batch: Optional[ForwardBatch]
+    ) -> Optional[state_post_forward.StatePerturbEvent]:
+        return state_post_forward.run(
+            maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
+            config=self._config,
+            state_canary=self._state_canary,
+            warmup_gate=self._warmup_gate,
+        )
 
     def perturb_req_to_token(
         self, maybe_inaccurate_forward_batch: Optional[ForwardBatch]

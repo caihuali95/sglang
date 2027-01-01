@@ -28,3 +28,10 @@ register_op(
     CUDA_ONLY,
     module="write",
 )
+
+register_op(
+    "kv_canary.launch_state_canary_prepare_forward_kernel",
+    KernelBackend.JIT,
+    CUDA_ONLY,
+    module="state",
+)

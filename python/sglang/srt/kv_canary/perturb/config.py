@@ -23,6 +23,9 @@ class PerturbConfig:
     real_kv_post_forward_prob: float
     target_group_kind: TargetGroupKind | None
     warmup_steps: int
+    state_post_forward_prob: float = 0.0
+    state_component: str | None = None
+    state_rank: int = -1
 
     @classmethod
     def from_env(cls) -> PerturbConfig:
@@ -33,11 +36,20 @@ class PerturbConfig:
         real_kv_post_forward_prob = (
             envs.SGLANG_KV_CANARY_PERTURB_REAL_KV_POST_FORWARD_PROB.get()
         )
+        state_component_raw = envs.SGLANG_KV_CANARY_PERTURB_STATE_COMPONENT.get()
+        state_component = (
+            state_component_raw.strip().lower()
+            if state_component_raw is not None and state_component_raw.strip()
+            else None
+        )
         return cls(
             req_to_token_prob=envs.SGLANG_KV_CANARY_PERTURB_REQ_TO_TOKEN_PROB.get(),
             real_kv_used_prob=real_kv_used_prob,
             real_kv_unused_cache_prob=real_kv_unused_cache_prob,
             real_kv_post_forward_prob=real_kv_post_forward_prob,
+            state_post_forward_prob=envs.SGLANG_KV_CANARY_PERTURB_STATE_POST_FORWARD_PROB.get(),
+            state_component=state_component,
+            state_rank=envs.SGLANG_KV_CANARY_PERTURB_STATE_RANK.get(),
             target_group_kind=_parse_target_group_kind_from_env(
                 raw=envs.SGLANG_KV_CANARY_PERTURB_TARGET_GROUP.get(),
                 real_kv_used_prob=real_kv_used_prob,
