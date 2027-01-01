@@ -15,6 +15,9 @@ for _mod, _fn, _backend in (
     ("verify", "launch_canary_verify_kernel", KernelBackend.JIT),
     ("verify", "launch_canary_verify_terminal_hashes_kernel", KernelBackend.JIT),
     ("canary_info", "launch_canary_info_kernel", KernelBackend.JIT),
+    ("state", "launch_state_canary_seal_kernel", KernelBackend.JIT),
+    ("state", "launch_state_canary_verify_kernel", KernelBackend.JIT),
+    ("state", "launch_state_canary_derive_tags_from_labels_kernel", KernelBackend.JIT),
 ):
     register_op(f"kv_canary.{_fn}", _backend, module=_mod)
 del _mod, _fn, _backend
