@@ -96,7 +96,9 @@ class ViolationReporter:
         ]
         self._last_logged_write_index = write_index
 
-        if self._config.mode is CanaryMode.LOG:
+        # log and abort modes log+count late post-admission violations without
+        # crashing the worker (abort enforces fail-closed rejection at admission).
+        if self._config.mode in (CanaryMode.LOG, CanaryMode.ABORT):
             for message in messages:
                 logger.warning(message)
             return

@@ -419,7 +419,7 @@ class TestChecksumDigestsTheBytesTheTransferMoves(unittest.TestCase):
         return moved
 
     def _verify(self, dst_req, expected) -> bool:
-        """The real `_verify_kv_checksums`; whether it found a mismatch."""
+        """The real `_verify_pd_admission`; whether it found a mismatch."""
         return _verify_on(self.decode, dst_req, expected)
 
     def test_both_peers_digest_the_moved_bytes(self):
@@ -487,7 +487,7 @@ class TestChecksumDigestsTheBytesTheTransferMoves(unittest.TestCase):
 
 
 def _verify_on(peer, dst_req, expected) -> bool:
-    """The real `_verify_kv_checksums` on peer's decode, its payloads rebuilt by
+    """The real `_verify_pd_admission` on peer's decode, its payloads rebuilt by
     the real `state_transfer_payloads`; whether it found a mismatch."""
     sched = _FakeScheduler(peer.computer, peer.req_to_token_pool.req_to_token)
     sched.token_to_kv_pool_allocator = peer.allocator
@@ -498,7 +498,7 @@ def _verify_on(peer, dst_req, expected) -> bool:
         "sglang.srt.disaggregation.decode.all_reduce_flags",
         lambda flags, group, op: flags,
     ):
-        sched._verify_kv_checksums(Mock(reqs=[dst_req]))
+        sched._verify_pd_admission(Mock(reqs=[dst_req]))
     return sched._handle_kv_checksum_mismatch.called
 
 

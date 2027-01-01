@@ -27,12 +27,23 @@ This example disables prefill CUDA graphs to simplify debugging. The canary uses
 | `--kv-canary none` | Default. Disables the canary. |
 | `--kv-canary log` | Logs violations and continues serving. |
 | `--kv-canary raise` | Raises a runtime error when the worker processes a violation. Use this for isolated reproduction and tests. |
+| `--kv-canary abort` | At disaggregated decode admission, reject a request with a failed or required but unavailable canary check. Later forward violations are logged. |
 | `--kv-canary-real-data none` | Default. Checks labels without hashing KV bytes. |
 | `--kv-canary-real-data partial` | Fingerprints the first 16 bytes of the first segment of each selected source. Later segments are skipped. |
 | `--kv-canary-real-data all` | Fingerprints all bytes in the selected segments. Coverage depends on the pool and layer. |
 | `--kv-canary-sweep-interval N` | Check cached rows on the first eligible forward and every N steps afterward. Zero disables sweeps by default. Any positive interval works with the unified radix cache and an enabled canary. Every 100 steps the watchdog checks for missed sweeps, including a missing cache attachment at the first check. Temporary memory grows with the number of cached slots. |
 
 For ordinary multi-head attention (MHA), fingerprints cover K from the first retained layer of each participating pool. Set `SGLANG_KV_CANARY_ENABLE_MHA_V=1` to include V where supported. Both this setting and the exact token check below default to off.
+
+## Protect disaggregated decode admission
+
+When prefill and decode run on separate workers, enable compatible canary settings on **both** roles. Start with logging on synthetic traffic and confirm that each rank checks the intended KV, draft and state data. To enforce the admission check, pass `--kv-canary abort` on both roles and select the same fingerprint policy.
+
+Labels can arrive with the final transfer even if an earlier KV segment is stale. To check payload bytes, select a matching fingerprint policy on both workers. Changes outside the selected bytes can go undetected.
+
+After transfer and any host restore, the decoder checks the request before inserting its KV into the cache or starting decode. Participating ranks agree on the requests to drop. A rejected request produces a terminal error, releases its resources and contributes no new decode payload. Check the terminal event even if the stream already has HTTP headers. Content already sent by a router or prefill worker cannot be recalled. For a strict first-token boundary, configure the request path to wait for decode admission.
+
+When `--disaggregation-enable-kv-checksum` is also enabled, the checksum and the canary evaluate independently. A checksum failure can still reject a request in canary logging mode. Compare the detector-specific outcomes on every rank. The canary does not prevent a later forward from using corrupted data before a delayed report arrives.
 
 ## Check which tokens are in KV
 
@@ -102,7 +113,7 @@ Watch the cumulative `[canary] runner=... violations=...` count every `SGLANG_KV
 
 The canary checks static KV pools. Both the pool and the attention backend must expose physical IDs for the selected cached tokens. The worker validates prefill and decode backends after setup, including each draft step. Two-batch overlap is unsupported because its backend does not expose physical rows. Unsupported paths can fail at startup or when binding attention metadata. No private prefix table is allocated to cover missing IDs.
 
-For ordinary full MHA on NVIDIA GPUs, use a complete packed list from Triton or FlashInfer, or an aligned page table from FA3, FA4 or TRT-LLM MHA. This release supports NVIDIA CUDA only. On ROCm, both `log` and `raise` refuse to start, including with AITER or explicit Triton. Leave `--kv-canary none` on ROCm. MLX, Torch native, CPU, XPU, NPU and MLU are unsupported.
+For ordinary full MHA on NVIDIA GPUs, use a complete packed list from Triton or FlashInfer, or an aligned page table from FA3, FA4 or TRT-LLM MHA. This release supports NVIDIA CUDA only. On ROCm, all enabled modes refuse to start, including with AITER or explicit Triton. Leave `--kv-canary none` on ROCm. MLX, Torch native, CPU, XPU, NPU and MLU are unsupported.
 
 FlashInfer MHA cannot use a dequantization workspace with the canary because its indices point into temporary storage. Beam search (`beam_width > 1`, rejected at request admission because member-row prefix ancestry is not tracked), encoder-decoder cross-attention, multi-item scoring, diffusion models, prefill context parallelism and compact ragged verification are unsupported. FlashAttention modes that use a separate local or prefill-aware window table, anchor a window at the start or bypass the KV cache are also unsupported.
 
@@ -114,12 +125,13 @@ The canary rejects TRT-LLM MLA for prefill and draft extend because uncached eag
 | --- | --- |
 | MHA and multi-head latent attention (MLA) | Checks token rows. MLA fingerprints cover the latent row from the first retained layer. |
 | Sliding-window attention | Checks the full and retained window rows separately. Per-request rings and windows over MLA are unsupported. Triton window decode can drop a required cached token and is refused. |
-| Hybrid linear attention | Checks attention KV only. Recurrent state is outside coverage. Excludes pipeline parallelism and speculative decoding. |
+| Hybrid linear attention | Checks attention KV. A hybrid linear KV pool excludes pipeline parallelism, speculative decoding and `--kv-canary abort` (until recurrent-state verification is wired). |
 | HND and vectorized 5-D layouts | Use a single pipeline stage without speculative decoding or disaggregated serving. Vectorized 5-D supports K fingerprinting only. |
 | DeepSeek sparse attention (DSA) | Excludes pipeline parallelism, disaggregated serving and speculative decoding. Requires a dense address table before sparse selection and one index key per token. Along with the latent row, the canary fingerprints index keys from the first layer that stores them, if any. Separate index scales are outside coverage. |
 | DeepSeek-V4 | Unsupported until the complete window is available before sparse selection. |
-| Speculative decoding on one server | Use fixed-step EAGLE, EAGLE3 or STANDALONE with top-k 1. Disable adaptive speculation. Single-layer EAGLE supports radix caching. For STANDALONE and multi-layer EAGLE, use `--disable-radix-cache` because a reused row can depend on a later token outside the matching key. Multi-layer EAGLE excludes pipeline parallelism. Its optional token check requires whole prompts. |
-| Draft attention | A draft that selects a sink and recent tokens requires Triton or FlashInfer MHA draft decode. The canary checks selected positions and consecutive links within each segment. It skips omitted tokens and links across gaps. |
+| Disaggregated prefill and decode | Use fixed roles. Omit `--enable-pd-role-switch` when the canary is enabled. Enable compatible labels on both peers. Incompatible peers fail only their own requests. Use one pipeline stage on both peers. Different attention TP sizes require identical labels across ranks, such as identity-only labels. Use `cpu_tensor` for decode retraction and keep `--disaggregation-decode-host-receive-threshold 1`. The host pool cannot carry labels. A pool with native block scales omitted by backup cannot resume safely on decode. |
+| Speculative decoding | Use fixed-step EAGLE, EAGLE3, or STANDALONE with top-k 1. Disable adaptive speculation. Single-layer EAGLE supports radix caching. For STANDALONE and multi-layer EAGLE, use `--disable-radix-cache` because a reused row can depend on a later token outside the matching key. Multi-layer EAGLE excludes pipeline parallelism and disaggregation. Its optional token check requires whole prompts. |
+| Draft attention | A draft that selects a sink and recent tokens requires Triton or FlashInfer MHA draft decode. The canary checks selected positions and consecutive links within each segment. It skips omitted tokens and links across gaps. Disaggregated single-layer EAGLE requires one full draft label band matching the target format and page size. Draft window labels cannot be transferred. |
 
 Omit `--elastic-ep-backend` when using KV canary. Elastic expert parallelism is temporarily unsupported, including with resizing disabled or CUDA graphs turned off. Fault recovery can retry a forward, and graph recapture can overwrite a pending check. Fixed expert parallelism is unaffected by this restriction.
 

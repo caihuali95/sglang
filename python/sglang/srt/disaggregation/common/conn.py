@@ -3424,6 +3424,7 @@ class CommonKVSender(BaseKVSender):
         self.curr_idx = 0
         self._transfer_num_kv_indices = 0
         self._transfer_state_bytes = 0
+        self._transfer_label_bytes = 0
         self._transfer_start_time = None
 
     def get_transfer_metric(self) -> KVTransferMetric:

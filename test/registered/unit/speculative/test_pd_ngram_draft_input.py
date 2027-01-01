@@ -177,7 +177,7 @@ class TestPdNgramPromptSeeding(CustomTestCase):
             ngram_embedding_manager=MagicMock(),
             _get_new_prebuilt_batch=lambda running_batch: batch,
             _nonblocking_admit_in_scope=lambda batch: False,
-            _verify_kv_checksums=lambda batch: None,
+            _verify_pd_admission=lambda batch: None,
         )
         batch.is_empty = lambda: False
         with get_context().override_server_args(disable_overlap_schedule=True):

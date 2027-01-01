@@ -3806,13 +3806,17 @@ class SchedulerDisaggregationDecodeMixin:
         batch = self._get_new_prebuilt_batch(running_batch)
         if batch is None:
             return None
-        nonblocking = self._nonblocking_admit_in_scope(batch)
+        # Admission reads the actual KV on the scheduler stream. A redundant
+        # older forward may still be writing a newly reused slot.
+        nonblocking = (
+            self._nonblocking_admit_in_scope(batch) and not self._canary_managers
+        )
         if get_schedule().launches_before_result and not nonblocking:
             # A finished request can still have a redundant forward writing a
             # row the admitted request will seed.
             self.schedule_stream.wait_stream(self.forward_stream)
         # Verify after host restore and before process_prebuilt caches any KV.
-        self._verify_kv_checksums(batch)
+        self._verify_pd_admission(batch)
         if batch.is_empty():
             return None
         self.ngram_embedding_manager.prepare_for_forward(
@@ -3858,16 +3862,21 @@ class SchedulerDisaggregationDecodeMixin:
             )
         )
 
-    def _verify_kv_checksums(self, batch: ScheduleBatch) -> None:
+    def _evaluate_kv_checksums_local(self, batch: ScheduleBatch):
+        from sglang.srt.kv_canary.pd_admission import AdmissionEvalResult
+
+        n = len(batch.reqs)
+        fail = [0] * n
+        unavail = [0] * n
+        messages: Dict[int, str] = {}
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
         if computer is None:
-            return
+            return AdmissionEvalResult(fail=fail, unavail=unavail, messages=messages)
 
         prealloc_queue = self.disagg_decode_prealloc_queue
         kv_manager = prealloc_queue.kv_manager
         mismatch_prob = envs.SGLANG_TEST_DISAGG_KV_CHECKSUM_MISMATCH_PROB.get()
-        mismatched = [0] * len(batch.reqs)
-        messages: Dict[int, str] = {}
+        metrics_sink = getattr(self, "_canary_metrics_sink", None)
         for i, req in enumerate(batch.reqs):
             expected = req.expected_kv_checksum
             if (
@@ -3875,6 +3884,12 @@ class SchedulerDisaggregationDecodeMixin:
                 or is_health_check_req(req)
                 or not kv_manager.should_verify_kv_checksum(_bootstrap_addr(req))
             ):
+                if not is_health_check_req(req):
+                    unavail[i] = 1
+                    if metrics_sink is not None:
+                        metrics_sink.record_pd_admission(
+                            detector="checksum", outcome="unavail"
+                        )
                 continue
             # Verified once. A retraction restores the row after decode has
             # written its own tokens into the last page, so the handoff digest
@@ -3901,53 +3916,234 @@ class SchedulerDisaggregationDecodeMixin:
             ):
                 actual ^= 1
             if actual != expected:
-                mismatched[i] = 1
+                fail[i] = 1
                 messages[i] = (
                     f"KV checksum mismatch req={req.rid} "
                     f"bootstrap_room={req.bootstrap_room} "
                     f"expected={expected:#x} got={actual:#x}"
                 )
+                if metrics_sink is not None:
+                    metrics_sink.record_pd_admission(
+                        detector="checksum", outcome="fail"
+                    )
+            elif metrics_sink is not None:
+                metrics_sink.record_pd_admission(detector="checksum", outcome="pass")
+        return AdmissionEvalResult(fail=fail, unavail=unavail, messages=messages)
 
-        # Corruption is per rank. Agree on the drop set first, or the TP ranks
-        # run different batches and hang on the next collective.
-        mismatched = all_reduce_flags(
-            mismatched, self.attn_tp_cpu_group, dist.ReduceOp.MAX
+    def _verify_pd_admission(self, batch: ScheduleBatch) -> None:
+        """Read-only admission verification (KV checksum and/or KV canary) after
+        restore and before ``process_prebuilt`` caches KV or streams tokens.
+
+        Evaluates each active detector locally, reduces all four columns across
+        TP ranks via MAX before either detector filters, and enforces the exact
+        shared drop set in one ``filter_batch`` call."""
+        from sglang.srt.kv_canary.config import CanaryMode
+        from sglang.srt.kv_canary.pd_admission import (
+            AdmissionEvalResult,
+            evaluate_pd_canary_admission,
+            reduce_and_decide_dual_run,
         )
-        if not any(mismatched):
+
+        checksum_active = self.kv_checksum_computer is not None
+        tp_worker = getattr(self, "tp_worker", None)
+        model_runner = getattr(tp_worker, "model_runner", None)
+        canary = getattr(model_runner, "canary_manager", None)
+        canary_mode = canary.config.mode if canary is not None else CanaryMode.NONE
+        canary_active = canary_mode is not CanaryMode.NONE
+        if not checksum_active and not canary_active:
             return
-        for i, req in enumerate(batch.reqs):
-            if mismatched[i]:
-                msg = messages.get(
-                    i,
-                    f"KV checksum mismatch on a peer rank req={req.rid} "
-                    f"bootstrap_room={req.bootstrap_room}",
-                )
-                logger.error(msg)
-                self._handle_kv_checksum_mismatch(req, msg)
-        batch.filter_batch(
-            keep_indices=[i for i, bad in enumerate(mismatched) if not bad]
+
+        n = len(batch.reqs)
+        metrics_sink = getattr(self, "_canary_metrics_sink", None)
+        checksum_eval = (
+            self._evaluate_kv_checksums_local(batch)
+            if checksum_active
+            else AdmissionEvalResult(fail=[0] * n, unavail=[0] * n)
         )
 
-    def _handle_kv_checksum_mismatch(self, req: Req, msg: str) -> None:
-        # A mismatch means the KV this worker received is not what prefill sent,
-        # so the cause is hardware or transport rather than the request. Serving
-        # keeps going and drops just this request; CI fails instead, because a
-        # single aborted request is easy to miss in a passing run -- unless the
-        # mismatch was injected to exercise this very path.
-        if (
-            envs.SGLANG_IS_IN_CI.get()
-            and envs.SGLANG_TEST_DISAGG_KV_CHECKSUM_MISMATCH_PROB.get() == 0
-        ):
+        if canary_active:
+            drafts = (
+                self.spec_worker.draft_model_runners()
+                if self.spec_worker is not None
+                else ()
+            )
+            draft = drafts[0] if drafts else None
+            canary_eval = evaluate_pd_canary_admission(
+                reqs=batch.reqs,
+                canary_manager=canary,
+                req_to_token_pool=self.req_to_token_pool,
+                allocator=self.token_to_kv_pool_allocator,
+                runner_ids=getattr(model_runner, "runner_ids", None),
+                draft_canary_manager=draft.canary_manager
+                if draft is not None
+                else None,
+                draft_allocator=draft.token_to_kv_pool_allocator
+                if draft is not None
+                else None,
+                metrics_sink=metrics_sink,
+            )
+        else:
+            canary_eval = AdmissionEvalResult(fail=[0] * n, unavail=[0] * n)
+
+        mandatory_canary = canary_mode is CanaryMode.ABORT
+        eligible_mask = [
+            (not is_health_check_req(req)) and pre_alloc_fill_len(req) > 0
+            for req in batch.reqs
+        ]
+        decision = reduce_and_decide_dual_run(
+            num_reqs=n,
+            checksum_active=checksum_active,
+            checksum_eval=checksum_eval,
+            canary_mode=canary_mode,
+            canary_eval=canary_eval,
+            tp_cpu_group=self.attn_tp_cpu_group,
+            mandatory_canary_expectation=mandatory_canary,
+            eligible_mask=eligible_mask,
+            metrics_sink=metrics_sink,
+            all_reduce_fn=all_reduce_flags,
+        )
+
+        for i in decision.log_indices:
+            req = batch.reqs[i]
+            msg = canary_eval.messages.get(
+                i,
+                f"KV canary admission violation on a peer rank req={req.rid} "
+                f"bootstrap_room={req.bootstrap_room}",
+            )
+            logger.warning(msg)
+
+        if decision.raise_indices:
+            i = decision.raise_indices[0]
+            req = batch.reqs[i]
+            msg = canary_eval.messages.get(
+                i,
+                f"KV canary admission violation on a peer rank req={req.rid} "
+                f"bootstrap_room={req.bootstrap_room}",
+            )
             raise RuntimeError(msg)
+
+        if not decision.abort_indices:
+            return
+
+        abort_set = set(decision.abort_indices)
+        for i in decision.abort_indices:
+            req = batch.reqs[i]
+            from_cs = bool(checksum_active and decision.checksum_fail[i])
+            cn_unavail_only = bool(
+                canary_active
+                and not decision.canary_fail[i]
+                and mandatory_canary
+                and decision.canary_unavail[i]
+            )
+            from_cn = bool(
+                canary_active and (decision.canary_fail[i] or cn_unavail_only)
+            )
+            parts = []
+            if from_cs:
+                parts.append(
+                    checksum_eval.messages.get(
+                        i,
+                        f"KV checksum mismatch on a peer rank req={req.rid} "
+                        f"bootstrap_room={req.bootstrap_room}",
+                    )
+                )
+            if from_cn:
+                fallback = (
+                    f"KV canary admission expectation unavailable on a peer rank "
+                    f"req={req.rid} bootstrap_room={req.bootstrap_room}"
+                    if cn_unavail_only
+                    else f"KV canary admission violation on a peer rank "
+                    f"req={req.rid} bootstrap_room={req.bootstrap_room}"
+                )
+                parts.append(canary_eval.messages.get(i, fallback))
+            msg = "; ".join(parts)
+            logger.error(msg)
+            if from_cs and not from_cn:
+                self._handle_kv_checksum_mismatch(req, msg)
+            else:
+                self._handle_pd_admission_abort(
+                    req, msg, from_checksum=from_cs, from_canary=from_cn
+                )
+        batch.filter_batch(keep_indices=[i for i in range(n) if i not in abort_set])
+
+    @staticmethod
+    def _suppress_unsent_admission_payload(req: Req) -> None:
+        """Drop unsent handoff tokens, logprobs, and aux payloads before abort.
+
+        Preserves any already-delivered prefix (``send_token_offset``) on resume
+        while guaranteeing zero unsent tokens or auxiliary fields leak in either
+        streaming or non-streaming error-only admission aborts.
+        """
+        sent = int(getattr(req, "send_token_offset", 0) or 0)
+        output_ids = getattr(req, "output_ids", None)
+        if output_ids is not None and len(output_ids) > sent:
+            del output_ids[sent:]
+        req.finished_len = sent
+        if hasattr(req, "reasoning_tokens"):
+            req.reasoning_tokens = min(int(req.reasoning_tokens), sent)
+        if (
+            getattr(req, "return_logprob", False)
+            and getattr(req, "logprob", None) is not None
+        ):
+            lp = req.logprob
+            lp_sent = int(getattr(req, "send_output_token_logprobs_offset", 0) or 0)
+            for attr in (
+                "output_token_logprobs_val",
+                "output_token_logprobs_idx",
+                "output_top_logprobs_val",
+                "output_top_logprobs_idx",
+                "output_token_ids_logprobs_val",
+                "output_token_ids_logprobs_idx",
+            ):
+                lst = getattr(lp, attr, None)
+                if lst is not None and len(lst) > lp_sent:
+                    del lst[lp_sent:]
+        sampling_mask_rows = getattr(req, "sampling_mask_rows", None)
+        if sampling_mask_rows is not None and hasattr(sampling_mask_rows, "take"):
+            sampling_mask_rows.take()
+        hidden_states = getattr(req, "hidden_states", None)
+        if hidden_states is not None and len(hidden_states) > sent:
+            del hidden_states[sent:]
+
+    def _handle_pd_admission_abort(
+        self,
+        req: Req,
+        msg: str,
+        *,
+        from_checksum: bool,
+        from_canary: bool,
+    ) -> None:
+        # Preserve CI fail-fast unless an explicit test fault injector is active.
+        any_injector = (
+            envs.SGLANG_TEST_DISAGG_KV_CHECKSUM_MISMATCH_PROB.get() > 0
+            or envs.SGLANG_KV_CANARY_PERTURB_REAL_KV_POST_FORWARD_PROB.get() > 0
+        )
+        if envs.SGLANG_IS_IN_CI.get() and not any_injector:
+            raise RuntimeError(msg)
+        reason = (
+            "KV checksum mismatch"
+            if from_checksum and not from_canary
+            else "KV canary admission mismatch"
+        )
+        self._suppress_unsent_admission_payload(req)
         prepare_abort(
             req,
-            "KV checksum mismatch",
+            reason,
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         )
         self.output_streamer.stream_output([req], req.return_logprob)
         self.request_retirer.release(req, checkpoint=False)
         if self.metrics_reporter.enable_metrics:
             self.metrics_collector.increment_transfer_failed_reqs()
+        metrics_sink = getattr(self, "_canary_metrics_sink", None)
+        if metrics_sink is not None:
+            if from_canary:
+                metrics_sink.record_pd_admission(detector="canary", outcome="abort")
+            if from_checksum:
+                metrics_sink.record_pd_admission(detector="checksum", outcome="abort")
+
+    def _handle_kv_checksum_mismatch(self, req: Req, msg: str) -> None:
+        self._handle_pd_admission_abort(req, msg, from_checksum=True, from_canary=False)
 
     def _get_new_prebuilt_batch(
         self: Scheduler, running_batch: ScheduleBatch

@@ -1158,6 +1158,25 @@ class TestEffectiveDraftPrefillRouteValidation(CustomTestCase):
 
 
 class TestHardeningGates(CustomTestCase):
+    def test_gate_refuses_hybrid_linear_under_abort_at_install(self):
+        from sglang.srt.kv_canary.config import CanaryMode
+        from sglang.srt.kv_canary.gate import _pool_refusals
+
+        pool = _hybrid_linear_pool(_mha_pool())
+        for mode in (CanaryMode.ABORT, CanaryMode.LOG):
+            reasons = _pool_refusals(
+                pool,
+                config=CanaryGateConfig(disaggregation_mode="decode", canary_mode=mode),
+            )
+            self.assertEqual(
+                any(
+                    "hybrid linear attention with --kv-canary abort" in r
+                    for r in reasons
+                ),
+                mode is CanaryMode.ABORT,
+                reasons,
+            )
+
     def test_child_backend_dequant_workspace_is_refused(self):
         """Child attention backends using FlashInfer dequant scratch are refused."""
         from sglang.srt.kv_canary.gate import _physical_row_refusals

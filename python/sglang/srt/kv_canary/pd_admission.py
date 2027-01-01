@@ -1,4 +1,12 @@
-"""Check retained KV spans locally before decode admission."""
+"""Read-only PD decode admission-boundary verifier and 4-column dual-run reducer.
+
+Runs after host restore and strictly before ``process_prebuilt`` inserts any
+received KV or state into radix caches or streams tokens. Local evaluation
+never drops requests on its own: all TP ranks first reduce four independent
+per-request columns ``(checksum_fail, checksum_unavail, canary_fail,
+canary_unavail)`` via ``MAX`` so every rank enforces the exact same keep set
+in a single ``filter_batch`` before the next collective.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +15,7 @@ from typing import Callable, Optional, Sequence
 
 import msgspec
 import torch
+import torch.distributed as dist
 
 from sglang.kernels.ops.kv_canary.consts import (
     TOKEN_TO_KV_SLOT_PADDING,
@@ -24,6 +33,8 @@ from sglang.kernels.ops.kv_canary.verify import (
     launch_canary_verify_terminal_hashes_kernel,
 )
 from sglang.srt.disaggregation.checksum import is_health_check_req
+from sglang.srt.disaggregation.utils import all_reduce_flags
+from sglang.srt.kv_canary.config import CanaryMode
 from sglang.srt.kv_canary.metrics import CanaryMetricsSink
 from sglang.srt.kv_canary.prefix import ExpectedPrefix
 from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
@@ -51,6 +62,16 @@ class AdmissionEvalResult(msgspec.Struct):
     fail: list[int]
     unavail: list[int]
     messages: dict[int, str] = {}
+
+
+class DualRunDecision(msgspec.Struct):
+    checksum_fail: list[int]
+    checksum_unavail: list[int]
+    canary_fail: list[int]
+    canary_unavail: list[int]
+    abort_indices: list[int]
+    raise_indices: list[int]
+    log_indices: list[int]
 
 
 def resolve_retained_spans(
@@ -1024,3 +1045,85 @@ def evaluate_pd_canary_admission(
             metrics_sink.record_pd_admission(detector="canary", outcome="pass")
 
     return AdmissionEvalResult(fail=fail, unavail=unavail, messages=messages)
+
+
+def reduce_and_decide_dual_run(
+    *,
+    num_reqs: int,
+    checksum_active: bool,
+    checksum_eval: AdmissionEvalResult,
+    canary_mode: CanaryMode,
+    canary_eval: AdmissionEvalResult,
+    tp_cpu_group,
+    mandatory_canary_expectation: bool = False,
+    eligible_mask: Optional[Sequence[bool]] = None,
+    metrics_sink: Optional[CanaryMetricsSink] = None,
+    all_reduce_fn=None,
+) -> DualRunDecision:
+    """Reduce 4 independent columns across TP ranks via MAX before any drop."""
+    if num_reqs == 0:
+        return DualRunDecision([], [], [], [], [], [], [])
+
+    packed = (
+        list(checksum_eval.fail)
+        + list(checksum_eval.unavail)
+        + list(canary_eval.fail)
+        + list(canary_eval.unavail)
+    )
+    reducer = all_reduce_fn if all_reduce_fn is not None else all_reduce_flags
+    reduced = reducer(packed, tp_cpu_group, dist.ReduceOp.MAX)
+    g_cs_fail = reduced[0:num_reqs]
+    g_cs_unavail = reduced[num_reqs : 2 * num_reqs]
+    g_cn_fail = reduced[2 * num_reqs : 3 * num_reqs]
+    g_cn_unavail = reduced[3 * num_reqs : 4 * num_reqs]
+
+    canary_active = canary_mode is not CanaryMode.NONE
+    abort_indices: list[int] = []
+    raise_indices: list[int] = []
+    log_indices: list[int] = []
+
+    for i in range(num_reqs):
+        cs_bad = bool(checksum_active and g_cs_fail[i])
+        cn_bad = bool(
+            canary_active
+            and (g_cn_fail[i] or (mandatory_canary_expectation and g_cn_unavail[i]))
+        )
+        row_eligible = eligible_mask is None or bool(eligible_mask[i])
+        if (
+            checksum_active
+            and canary_active
+            and metrics_sink is not None
+            and row_eligible
+        ):
+            if not g_cs_unavail[i] and not g_cn_unavail[i]:
+                if cs_bad and cn_bad:
+                    metrics_sink.record_pd_admission(
+                        detector="dual_run", outcome="agree_fail"
+                    )
+                elif not cs_bad and not cn_bad:
+                    metrics_sink.record_pd_admission(
+                        detector="dual_run", outcome="agree_pass"
+                    )
+                else:
+                    metrics_sink.record_pd_admission(
+                        detector="dual_run", outcome="disagree"
+                    )
+        if cs_bad:
+            abort_indices.append(i)
+        elif cn_bad:
+            if canary_mode is CanaryMode.ABORT:
+                abort_indices.append(i)
+            elif canary_mode is CanaryMode.RAISE:
+                raise_indices.append(i)
+            else:
+                log_indices.append(i)
+
+    return DualRunDecision(
+        checksum_fail=g_cs_fail,
+        checksum_unavail=g_cs_unavail,
+        canary_fail=g_cn_fail,
+        canary_unavail=g_cn_unavail,
+        abort_indices=abort_indices,
+        raise_indices=raise_indices,
+        log_indices=log_indices,
+    )
