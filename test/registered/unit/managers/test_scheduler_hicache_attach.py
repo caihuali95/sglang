@@ -39,7 +39,18 @@ class TestSchedulerHiCacheAttach(CustomTestCase):
             attach_storage_backend=lambda **kwargs: (True, "attached"),
             detach_storage_backend=lambda: (True, "detached"),
         )
+        scheduler.weight_updater = SimpleNamespace(storage_attach_error=lambda: None)
         return scheduler
+
+    def test_rejected_attach_leaves_storage_disabled(self):
+        scheduler = self._scheduler(hicache_storage_backend=None)
+        scheduler.weight_updater.storage_attach_error = lambda: "weights changed"
+        result = scheduler.attach_hicache_storage_wrapped(
+            AttachHiCacheStorageReqInput(hicache_storage_backend="file")
+        )
+        self.assertFalse(result.success)
+        self.assertEqual(result.message, "weights changed")
+        self.assertIsNone(get_memory().hicache_storage_backend)
 
     def test_attach_reaches_the_namespace_readers(self):
         scheduler = self._scheduler(hicache_storage_backend=None)

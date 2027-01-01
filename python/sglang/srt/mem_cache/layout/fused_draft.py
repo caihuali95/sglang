@@ -323,7 +323,8 @@ class FusedDraftPlacement(msgspec.Struct, frozen=True, kw_only=True):
     runners: Tuple[RunnerLanes, ...]
     # The declared draft parts, by host.
     parts: Dict[str, DraftPartDecl] = {}
-    source: Optional[Tuple[str, Optional[str]]] = None
+    # Ordered producer identity for persistent storage only.
+    source: Optional[str] = None
 
     def __post_init__(self):
         assert len(self.runners) > 0, "a placement needs at least one draft runner"
