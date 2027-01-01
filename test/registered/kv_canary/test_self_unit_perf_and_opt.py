@@ -656,11 +656,16 @@ class TestHotPathOptimizations(CustomTestCase):
             mgr.prepare_graph_decode_in_graph(
                 fb, req_to_token_pool=pool, full_band_labels=labels
             )
-            mgr.verify_graph_decode_in_graph(4)
+            owner._active_capture_decode_state_bs = 4
+            with owner._graph_state_check(seal=False):
+                torch.cuda._sleep(10000)
             # Simulated in-graph state update on slot 3 & 5.
             conv[3].add_(0.25)
             conv[5].add_(0.5)
-            mgr.seal_graph_decode_in_graph(4, full_band_labels=labels)
+            with owner._graph_state_check(seal=True):
+                torch.cuda._sleep(10000)
+        owner._active_capture_decode_state_bs = 0
+        self.assertTrue(owner.graph_decode_state_captured)
         self.assertTrue(mgr._graph_buffers_frozen)
 
         # Seed labels at pos=0 (slots 10, 20) and pos=1 (slots 11, 21), and pre-seal

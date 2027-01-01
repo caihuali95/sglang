@@ -321,6 +321,11 @@ class CanaryManager:
         self, state_canary: StateCanaryManager, *, runner_ids=None
     ) -> None:
         self._state_canary = state_canary
+        self._graph_state_stream = (
+            create_device_stream(state_canary.device)
+            if state_canary.device.type == "cuda"
+            else None
+        )
         self._runner_ids = runner_ids
         state_canary.configure_graph_decode_buffers(
             max_bs=max(64, self._launch_capacities.per_forward_write_req_capacity),
@@ -567,17 +572,49 @@ class CanaryManager:
         self._last_launch_read_shared_tables_after_forward = False
         return flag
 
+    @contextlib.contextmanager
+    def _graph_state_check(self, *, seal: bool) -> Iterator[None]:
+        bs = self._active_capture_decode_state_bs
+        state = self._state_canary
+        if not bs or state is None:
+            yield
+            return
+
+        def run() -> None:
+            if seal:
+                labels = self._full_band_labels()
+                assert labels is not None
+                state.seal_graph_decode_in_graph(bs, full_band_labels=labels)
+            else:
+                state.verify_graph_decode_in_graph(bs)
+
+        stream = self._graph_state_stream
+        if stream is None or not torch.cuda.is_current_stream_capturing():
+            yield
+            run()
+            return
+
+        # resolve() has already snapshotted both tags. State and KV use
+        # independent scratch and atomically reserve any shared violation rows.
+        # Join before model reads (HEAD) or status/result consumption (TAIL).
+        main = torch.cuda.current_stream(state.device)
+        stream.wait_stream(main)
+        try:
+            with torch.cuda.stream(stream):
+                run()
+            yield
+        finally:
+            main.wait_stream(stream)
+        if seal:
+            self._graph_decode_state_captured = True
+
     def pre_ops_maybe_inside_graph(
         self, forward_batch: ForwardBatch
     ) -> PreparedForward:
-        res = self._active_single_forward_manager().pre_ops_maybe_inside_graph(
-            forward_batch
-        )
-        if self._active_capture_decode_state_bs > 0 and self._state_canary is not None:
-            self._state_canary.verify_graph_decode_in_graph(
-                self._active_capture_decode_state_bs
+        with self._graph_state_check(seal=False):
+            return self._active_single_forward_manager().pre_ops_maybe_inside_graph(
+                forward_batch
             )
-        return res
 
     def _active_single_forward_manager(self) -> SingleForwardManager:
         assert self._active_single_forward_manager_index is not None, (
@@ -591,22 +628,11 @@ class CanaryManager:
         forward_batch: ForwardBatch,
         pre_ops_output: PreparedForward,
     ) -> None:
-        self._active_single_forward_manager().post_ops_maybe_inside_graph(
-            forward_batch, pre_ops_output
-        )
-        if self._active_capture_decode_state_bs > 0 and self._state_canary is not None:
-            bs = self._active_capture_decode_state_bs
-            self._active_capture_decode_state_bs = 0
-            full_labels = self._full_band_labels()
-            assert full_labels is not None
-            self._state_canary.seal_graph_decode_in_graph(
-                bs, full_band_labels=full_labels
+        with self._graph_state_check(seal=True):
+            self._active_single_forward_manager().post_ops_maybe_inside_graph(
+                forward_batch, pre_ops_output
             )
-            if (
-                self._state_canary.device.type == "cuda"
-                and torch.cuda.is_current_stream_capturing()
-            ):
-                self._graph_decode_state_captured = True
+        self._active_capture_decode_state_bs = 0
 
     @contextlib.contextmanager
     def with_ops_outside_graph(
