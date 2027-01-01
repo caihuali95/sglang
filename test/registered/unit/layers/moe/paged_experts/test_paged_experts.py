@@ -832,7 +832,7 @@ class TestSizing(CustomTestCase):
                 )
             ),
             pp_size=1,
-            planned_entry_bytes=lambda name: None,
+            planned_entry_bytes=dict,
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             hybrid_gdn_config=None,
             hybrid_kda_config=None,
@@ -933,7 +933,7 @@ class TestSizing(CustomTestCase):
                 )
             ),
             pp_size=1,
-            planned_entry_bytes=lambda name: None,
+            planned_entry_bytes=dict,
             spec_algorithm=SimpleNamespace(is_none=lambda: False),
             hybrid_gdn_config=None,
             hybrid_kda_config=None,

@@ -33,12 +33,10 @@ import torch
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLifetime
-from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
+from sglang.srt.mem_cache.kv.decl import KV_PART, MHAGeometry, WindowLifetime
+from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.layout.unit import draft_owner
-from sglang.srt.mem_cache.layout.fused_draft import (
-    FusedDraftPlacement,
-)
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.unified_draft_pool import (
     routed_draft_pool,
 )
@@ -48,9 +46,9 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.unified_allocator_fixtures import (
     FakeUnifiedSWAKVPool,
     arena_of,
-    draft_part,
     plan_stand_in,
     stand_in_views,
+    token_sub_pool,
 )
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -63,43 +61,40 @@ _SWA_WINDOW = 128
 
 
 def _build(n_full=32, n_swa=16, *, swa_geometry=None):
-    parts = {
-        "full": draft_part(
-            MHAGeometry(
-                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
-            )
+    counts = {"full": [1]}
+    regions = {
+        "full": MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
         )
     }
     if swa_geometry is not None:
-        parts["swa"] = draft_part(
-            swa_geometry, host="swa", lifetime=WindowLifetime(window=_SWA_WINDOW)
-        )
-    full_spec = MHASubPoolSpec(
-        name="full",
-        layer_num=2,
-        head_num=2,
-        head_dim=4,
-        store_dtype=torch.bfloat16,
-        grow_direction="down",
-        draft_part=parts["full"],
+        counts["swa"] = [1]
+        regions["swa"] = swa_geometry
+    placement = FusedDraftPlacement.from_counts(
+        counts=counts,
+        geometries=regions,
+        # This pool names its window sub-pool `swa`.
+        lifetimes=(
+            {"swa": WindowLifetime(window=_SWA_WINDOW)} if "swa" in counts else None
+        ),
     )
-    swa_spec = MHASubPoolSpec(
-        name="swa",
-        layer_num=1,
-        head_num=2,
-        head_dim=4,
-        store_dtype=torch.bfloat16,
-        grow_direction="up",
-        draft_part=parts.get("swa"),
+    geometry = MHAGeometry(
+        head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.bfloat16
     )
-    total = n_full * full_spec.entry_bytes() + n_swa * swa_spec.entry_bytes()
+    full = token_sub_pool(
+        "full", "down", geometry=geometry, layer_num=2, fused_draft=placement
+    )
+    swa = token_sub_pool(
+        "swa", "up", geometry=geometry, layer_num=1, fused_draft=placement
+    )
+    total = n_full * full.layout.entry_bytes + n_swa * swa.layout.entry_bytes
     pool = arena_of(
+        [full, swa],
         total_bytes=total,
-        sub_pool_specs=[full_spec, swa_spec],
         device=_DEV,
         enable_memory_saver=False,
         page_size=_PS,
-        fused_draft=FusedDraftPlacement.from_parts(parts),
+        fused_draft=placement,
     )
     kvcache = FakeUnifiedSWAKVPool(pool)
     allocator = ChainAllocator(
@@ -116,9 +111,9 @@ def _build(n_full=32, n_swa=16, *, swa_geometry=None):
     )
     draft_pool = DraftMHAView(
         arena=pool,
-        host_spec=pool.spec("full"),
+        sub_pool="full",
         layout=pool.unit_layout("full"),
-        owner=draft_owner(0),
+        part=full.part(KV_PART, owner=draft_owner(0)),
         layer_lanes={0: 0},
     )
     return pool, allocator, kvcache, draft_pool

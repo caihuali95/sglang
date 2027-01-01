@@ -60,8 +60,8 @@ class TestUncachedStateShare(CustomTestCase):
         only twice the running requests: a decode node booted 539 requests on
         1815 FULL tokens and refused every longer prompt."""
         _, plan, _ = _build(state=True)
-        state_bytes = plan.sub_pool("mamba").spec.entry_bytes()
-        owner_bytes = plan.owner().spec.entry_bytes()
+        state_bytes = plan.sub_pool("mamba").layout.entry_bytes
+        owner_bytes = plan.owner().layout.entry_bytes
         inp = KVSizingInputs(
             budget_bytes=4096 * state_bytes,
             context_len=16,
@@ -235,7 +235,7 @@ class TestRunningCapWithoutStateShare(CustomTestCase):
         self.assertEqual(sized.full_tokens, cap)
         # At most half a state slot of tokens goes to requests.
         slot_tokens = (
-            plan.sub_pool("mamba").spec.entry_bytes() // plan.owner().spec.entry_bytes()
+            plan.sub_pool("mamba").spec.entry_bytes() // plan.owner().layout.entry_bytes
         )
         self.assertGreaterEqual(running, (cap - slot_tokens) // 2)
         # Monotone: every smaller ask fits, no larger one does.

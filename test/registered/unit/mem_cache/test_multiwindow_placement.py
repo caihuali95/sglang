@@ -10,10 +10,11 @@ import torch
 from sglang.srt.mem_cache.capacity import create_prefill_budget, reclaim_for_prealloc
 from sglang.srt.mem_cache.kv.alloc.band import FloatBand
 from sglang.srt.mem_cache.kv.alloc.pricing import NO_MOVE, plan
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLifetime
-from sglang.srt.mem_cache.layout.fused_draft import (
-    FusedDraftPlacement,
+from sglang.srt.mem_cache.kv.decl import (
+    MHAGeometry,
+    WindowLifetime,
 )
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.token_demand import token_demand
 from sglang.test.unified_allocator_fixtures import (

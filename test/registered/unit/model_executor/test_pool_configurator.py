@@ -281,6 +281,23 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(allocation_bytes(full_tokens), available)
         self.assertGreater(allocation_bytes(full_tokens + page_size), available)
 
+    def test_both_fused_entries_come_from_one_plan(self):
+        """A draft fused into both the full and the window entries prices the
+        two from one plan: the configurator asks for the planned entries once
+        and both band lookups read that answer. A second plan per band turns
+        this red."""
+        mr = self._make_swa_runner(enable_unified_memory=True)
+        mr.planned_entry_bytes.return_value = {"full": 4096, "window_128": 2048}
+        mr.target_window_sub_pool.return_value = "window_128"
+        with mock_cpu_env():
+            from sglang.srt.mem_cache.kv_cache_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+        self.assertEqual(mr.planned_entry_bytes.call_count, 1)
+        self.assertEqual((cfg._fused_full_entry, cfg._fused_swa_entry), (4096, 2048))
+
     @patch(
         "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.calculate_mla_kv_cache_dim",
         return_value=576,

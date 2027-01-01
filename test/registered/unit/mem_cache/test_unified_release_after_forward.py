@@ -29,10 +29,11 @@ from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.kv.alloc import band as band_module
 from sglang.srt.mem_cache.kv.alloc.band import settle_pending_for_recovery
 from sglang.srt.mem_cache.kv.alloc.pricing import NO_MOVE, plan
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLifetime
-from sglang.srt.mem_cache.layout.fused_draft import (
-    FusedDraftPlacement,
+from sglang.srt.mem_cache.kv.decl import (
+    MHAGeometry,
+    WindowLifetime,
 )
+from sglang.srt.mem_cache.layout.fused_draft import FusedDraftPlacement
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.components import ComponentType

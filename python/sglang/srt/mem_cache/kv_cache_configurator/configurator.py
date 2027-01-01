@@ -6,7 +6,7 @@ import math
 import uuid
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 import msgspec
 import torch
@@ -1124,21 +1124,21 @@ class KVCacheConfigurator:
             )
         from sglang.srt.mem_cache.kv.decl import StateGeometry
 
-        # The draft's resolved dtype must match its region, which can differ
-        # from the target's rows. Compare logical KV dtypes, not their storage:
+        # The draft's resolved dtype must match its rows', which can differ
+        # from the target's. Compare logical KV dtypes, not their storage:
         # every fp8 flavor is stored as uint8.
         for part in placement.parts.values():
             if isinstance(part.geometry, StateGeometry):
                 continue
-            region_kv_dtype = part.geometry.kv_cache_dtype
-            if self.kv_cache_dtype != region_kv_dtype:
+            part_kv_dtype = part.geometry.kv_cache_dtype
+            if self.kv_cache_dtype != part_kv_dtype:
                 raise ValueError(
                     f"Fused draft KV: the draft resolved its KV cache dtype to "
-                    f"{self.kv_cache_dtype}, but its region inside the target's "
-                    f"pages holds {region_kv_dtype}: the draft model keeps a "
+                    f"{self.kv_cache_dtype}, but its rows inside the target's "
+                    f"pages hold {part_kv_dtype}: the draft model keeps a "
                     "quant config other than the one its class declares through "
                     "own_quant_config. Set --speculative-draft-kv-cache-dtype "
-                    "explicitly so the region is sized in the draft's KV dtype."
+                    "explicitly so its rows are sized in the draft's KV dtype."
                 )
         return placement
 
@@ -1245,20 +1245,15 @@ class KVCacheConfigurator:
         full_layer_parts = ()
         if self.use_mla_backend:
             sparse = self._unified_sparse_attention(full_layer_ids)
+            row_format, index_keys = (None, None) if sparse is None else sparse
+            # The rows as the layers store them, in their format if any.
             full_geometry = MLAGeometry(
                 kv_lora_rank=self.model_config.kv_lora_rank,
                 qk_rope_head_dim=self.model_config.qk_rope_head_dim,
                 kv_cache_dtype=self.kv_cache_dtype,
+                row_format=row_format,
             )
-            if sparse is not None:
-                row_format, index_keys = sparse
-                full_geometry = MLAGeometry(
-                    kv_lora_rank=self.model_config.kv_lora_rank,
-                    qk_rope_head_dim=self.model_config.qk_rope_head_dim,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                    row_format=row_format,
-                    layer_major=True,
-                )
+            if index_keys is not None:
                 full_layer_parts = (index_keys,)
         elif has_window:
             geometry = self._unified_swa_head_geometry()
@@ -1358,6 +1353,29 @@ class KVCacheConfigurator:
             full_layer_parts=full_layer_parts,
             **window,
             **state,
+        )
+
+    def _plan_unified(self, placement, *, speculative_num_draft_tokens=None):
+        """The unified plan of this runner's layers with the fused draft
+        ``placement``. A sub-pool whose latent rows are stored in a row format
+        (a sparse-attention model's, beside its indexer's keys) is laid out
+        layer by layer, the only layout their readers take."""
+        from sglang.srt.mem_cache.kv.decl import MLAGeometry, sub_pool_name
+        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+
+        decls = self._kv_layer_decls()
+        return plan_kv_storage(
+            decls,
+            page_size=self.page_size,
+            fused_draft=placement,
+            speculative_num_draft_tokens=speculative_num_draft_tokens,
+            layer_major=frozenset(
+                sub_pool_name(part.lifetime)
+                for decl in decls
+                for part in decl.parts
+                if isinstance(part.geometry, MLAGeometry)
+                and part.geometry.row_format is not None
+            ),
         )
 
     def _init_unified_pools(self, *, sizes: _PoolSizes) -> KVStorage:
@@ -1674,15 +1692,15 @@ class KVCacheConfigurator:
             window_layer_ids=window_layer_ids,
         )
         num_runners = len(self.draft_runners)
-        region_kv_label = first_runner.kv_cache_dtype_str
-        region_kv_dtype = first_runner.kv_cache_dtype
-        if region_kv_label == "mxfp8":
+        draft_kv_label = first_runner.kv_cache_dtype_str
+        draft_kv_dtype = first_runner.kv_cache_dtype
+        if draft_kv_label == "mxfp8":
             # A draft region stores no block scales, and a draft view reads none.
             return FusedDraftDecision(
                 declined=(
-                    "the draft would store its KV cache as mxfp8, which a fused draft "
-                    "region does not hold; pass --speculative-draft-kv-cache-dtype "
-                    "bf16 or fp8_e4m3"
+                    "the draft would store its KV cache as mxfp8, whose block scales "
+                    "a fused draft's rows do not hold; pass "
+                    "--speculative-draft-kv-cache-dtype bf16 or fp8_e4m3"
                 )
             )
         ctx = self._placement_context()
@@ -1690,8 +1708,8 @@ class KVCacheConfigurator:
             profile=profile,
             num_runners=num_runners,
             ctx=ctx,
-            store_dtype=store_dtype_for(region_kv_dtype),
-            kv_dtype=region_kv_dtype,
+            store_dtype=store_dtype_for(draft_kv_dtype),
+            kv_dtype=draft_kv_dtype,
         )
 
         if decision.placement is None:
@@ -1740,25 +1758,22 @@ class KVCacheConfigurator:
             and self.mambaish_config.mamba2_cache_params.is_mamba2_ssd
         )
 
-    def planned_entry_bytes(self, sub_pool_name: str) -> Optional[int]:
-        """Per-token bytes of ``sub_pool_name``'s planned entry (the target's
-        rows, a fused draft's and the pad) when its units hold rows the target
-        does not write, from the plan the pool is built from, so the priced
-        and the allocated entry agree. None when the target writes every row
-        (MXFP8 scale rows included): the sizing prices those rows itself."""
-        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
-
+    def planned_entry_bytes(self) -> Dict[str, int]:
+        """Per-token bytes of the planned entry (the target's rows, a fused
+        draft's and the pad) of each sub-pool whose units hold rows the target
+        does not write, by name, from one plan of the placement the pool is
+        built from, so the priced and the allocated entry agree. A sub-pool
+        whose rows the target writes all (MXFP8 scale rows included) has none:
+        the sizing prices those rows itself."""
         placement = self._fused_draft_decision().placement
         if placement is None:
-            return None
-        if sub_pool_name not in placement.parts:
-            return None
-        layout = plan_kv_storage(
-            self._kv_layer_decls(), page_size=self.page_size, fused_draft=placement
-        ).unit_layout(sub_pool_name)
-        if all(rows.owner == "target" for rows in layout.types):
-            return None
-        return layout.entry_bytes
+            return {}
+        plan = self._plan_unified(placement)
+        return {
+            s.name: s.layout.entry_bytes
+            for s in plan.sub_pools
+            if any(rows.owner != "target" for rows in s.layout.types)
+        }
 
     def target_window_sub_pool(self) -> Optional[str]:
         """The sub-pool of the longest window the target's layers declare: the
@@ -4431,7 +4446,6 @@ class KVCacheConfigurator:
     def _unified_config_from_budget(
         self, budget_bytes, *, cap_tokens=None, sync_pp: bool = True
     ):
-        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
         from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
         from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
 
@@ -4451,15 +4465,11 @@ class KVCacheConfigurator:
                     "Unified KV sizing requires the draft payload in the storage "
                     "plan; a separate private draft pool is not budgeted."
                 )
-            self._unified_plan = plan_kv_storage(
-                self._kv_layer_decls(),
-                page_size=self.page_size,
-                fused_draft=placement,
-                speculative_num_draft_tokens=(
-                    None
-                    if _pd_prefill_skips_mamba_spec_state()
-                    else max_speculative_num_draft_tokens()
-                ),
+            self._unified_plan = self._plan_unified(
+                placement,
+                speculative_num_draft_tokens=None
+                if _pd_prefill_skips_mamba_spec_state()
+                else max_speculative_num_draft_tokens(),
             )
         from sglang.srt.mem_cache.kv.decl import StateLifetime, WindowLifetime
 
@@ -4605,7 +4615,7 @@ class KVCacheConfigurator:
         pp_layer_scale = max_stage_mamba_layers / max(len(all_mamba_layers), 1)
         # A fused draft state block widens every state slot: price the entry
         # the unified factory carves out (host + draft + pad), not the host's.
-        fused_state_entry = self.planned_entry_bytes("mamba")
+        fused_state_entry = self.planned_entry_bytes().get("mamba")
         per_req = (
             config.mamba2_cache_params.mamba_cache_per_req
             if fused_state_entry is None
