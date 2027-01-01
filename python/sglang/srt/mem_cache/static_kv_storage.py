@@ -897,6 +897,14 @@ class StaticKVStorage:
         label = self._states().labels.get(entry.sub_pool)
         return label.window_sub_pool if label is not None else None
 
+    def layout_identity(self) -> None:
+        """See `KVStorage.layout_identity`: none; peers compare a static pool's
+        page size, dtype and item lengths instead."""
+        return None
+
+    def requires_layout_identity(self) -> bool:
+        return False
+
     def sub_pool_names(self) -> Tuple[str, ...]:
         return (self.owner,)
 

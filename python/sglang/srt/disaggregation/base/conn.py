@@ -125,6 +125,11 @@ class KVArgs:
     # Physical layout of the SWA sub-pool ("nhd", "hnd" or "vectorized_5d");
     # None when the SWA state is not held in an MHA sub-pool.
     swa_kv_cache_layout: Optional[str]
+    # A unified pool's layout identity (`KVStorage.layout_identity`), which a PD
+    # peer's must equal; None for static pools. When required, a peer that states
+    # none (one predating it) cannot pair.
+    layout_identity: Optional[str] = None
+    requires_layout_identity: bool = False
     # NIXL KV packing: an SWA hybrid of NHD MHA pools (see setup_state_kv_args).
     kv_packable: bool = False
     # PD sends a full copy of this Index-K state to each Decode DCP rank.

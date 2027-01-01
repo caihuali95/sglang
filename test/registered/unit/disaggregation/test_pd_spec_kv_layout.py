@@ -48,7 +48,11 @@ def decode_manager(spec_kv_layout):
     manager = CommonKVManager.__new__(CommonKVManager)
     manager.prefill_info_table = {}
     manager.kv_args = SimpleNamespace(
-        page_size=PAGE, engine_rank=0, watermark_policy=None
+        page_size=PAGE,
+        engine_rank=0,
+        watermark_policy=None,
+        layout_identity=None,
+        requires_layout_identity=False,
     )
     manager.kv_cache_dtype_str = "bf16"
     manager.kv_layout = None

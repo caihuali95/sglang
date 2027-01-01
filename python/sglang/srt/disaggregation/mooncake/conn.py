@@ -1468,8 +1468,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
         fully_checked = True
         for i, st in enumerate(state_types):
+            if st == StateType.MAMBA:
+                mismatch = self._unified_state_slot_mismatch(i, peer)
+                if mismatch is not None:
+                    return False, mismatch
+                continue
             if not self._is_generic_kvcache_state_type(st):
-                # Mamba, DSA tail and MiniMax send paths check their own layout.
+                # DSA tail and MiniMax send paths check their own layout.
                 continue
             dst_keys = peer.keys.state[i] if i < len(peer.keys.state) else ()
             dst_item_lens = (
@@ -1532,6 +1537,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if mismatch is not None:
                 return False, mismatch
         return fully_checked, None
+
+    def _unified_state_slot_mismatch(self, i: int, peer: MooncakePeer) -> Optional[str]:
+        """Same-TP unified transfers copy whole state slots. Require the peer
+        to publish a destination for each slot with the same byte pitch.
+        Other Mamba transfers use their own slicing and validation paths.
+        """
+        layout = peer.layout
+        if (
+            not get_memory().enable_unified_memory
+            or layout.attn_tp_size != self.state_tp_size
+        ):
+            return None
+        src = list(self.kv_args.state_item_lens[i])
+        keys = peer.keys.state[i] if i < len(peer.keys.state) else ()
+        dst = list(layout.state_item_lens[i]) if i < len(layout.state_item_lens) else []
+        if not keys or len(keys) != len(dst):
+            return f"{StateType.MAMBA} state slot mismatch: missing destination keys or pitches"
+        if dst == src:
+            return None
+        return (
+            f"{StateType.MAMBA} state slot mismatch: prefill slots are {src} B "
+            f"apart, decode slots {dst} B. Both servers need the same model, "
+            "speculative decoding and unified memory settings, and a version "
+            "that lays a speculative state's slots out alike."
+        )
 
     def _send_kvcache_generic(
         self,

@@ -6086,6 +6086,8 @@ def _construct_common_kv_manager(
         kv_cache_dtype_str="bfloat16",
         kv_layout=None,
         watermark_policy=None,
+        layout_identity=None,
+        requires_layout_identity=False,
         kv_item_lens=[],
         state_item_lens=[],
         state_types=[],
