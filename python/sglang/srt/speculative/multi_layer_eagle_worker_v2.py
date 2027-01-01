@@ -1050,6 +1050,8 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                 self.draft_runner_list[0],
                 self.cuda_graph_runner_for_draft_extend,
                 return_hidden_states_before_norm=True,
+                # Each eager step plans its own final batch, including step zero.
+                plan_metadata=False,
                 widened_out_cache_loc=boundary_kv_locs,
                 widened_positions=boundary_kv_positions,
                 iteration_ids=iteration_ids,

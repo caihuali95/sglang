@@ -116,7 +116,13 @@ def per_step_draft_out_cache_loc(
 
 @contextmanager
 def draft_step_writes(
-    forward_batch, step: int, *, topk: int, num_steps: int, enabled: bool
+    forward_batch,
+    step: int,
+    *,
+    topk: int,
+    num_steps: int,
+    enabled: bool,
+    graph_refill: bool = False,
 ):
     """Bind draft step ``step``'s slice of the batch's write ids, as
     `EagleWorkerV2.draft_forward` slices them, and its columns of the
@@ -134,9 +140,10 @@ def draft_step_writes(
         # A chain draft writes the leading columns of the verify window.
         assert topk == 1 and isinstance(cols, slice) and cols.step is None
         step_cols = slice(cols.start + step, cols.start + step + 1)
-    forward_batch.out_cache_loc = per_step_draft_out_cache_loc(
-        loc, forward_batch.batch_size, topk, num_steps
-    )[step]
+    # Graph refill uses only the shape and the plan's columns. Eager kernels
+    # read flat offsets and need a dense vector, but only for this step.
+    step_loc = loc.view(forward_batch.batch_size * topk, num_steps)[:, step]
+    forward_batch.out_cache_loc = step_loc if graph_refill else step_loc.contiguous()
     forward_batch.iteration_cols = step_cols
     try:
         yield

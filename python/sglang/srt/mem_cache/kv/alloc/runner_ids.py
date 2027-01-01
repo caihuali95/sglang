@@ -432,6 +432,14 @@ class RunnerIds:
         )
         return pad_with_sink(ids, out_cache_loc.shape[0])
 
+    def fill_graph_write_ids(self, forward_batch, kind: IdSpaceKind, out: torch.Tensor):
+        """Refill the captured write buffer from the same plan as eager writes."""
+        ids = forward_batch.iteration_ids.write_ids(
+            self, kind=kind, cols=forward_batch.iteration_cols, out=out
+        )
+        if ids is None:
+            raise RuntimeError(f"Missing graph write IDs for {kind}")
+
     def capture_token_capacity(self, max_token_pool_size: int) -> int:
         """Host capture rows are indexed by request-token IDs, not kernel IDs.
 

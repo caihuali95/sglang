@@ -307,6 +307,7 @@ def prepare_for_draft_extend(
     cuda_graph_runner: Any,
     *,
     return_hidden_states_before_norm: bool,
+    plan_metadata: bool = True,
     widened_out_cache_loc: Optional[torch.Tensor] = None,
     widened_positions: Optional[torch.Tensor] = None,
     iteration_ids: Optional[IterationIds] = None,
@@ -409,10 +410,11 @@ def prepare_for_draft_extend(
         # Supply CPU mirror (extend_seq_lens are all num_window_tokens) so
         # backend max() reads from list without a per-iter D2H sync.
         forward_batch.extend_seq_lens_cpu = [num_window_tokens] * bs
-    can_run_decode_cuda_graph = cuda_graph_runner and cuda_graph_runner.can_run_graph(
-        forward_batch
-    )
-    if not batch.forward_mode.is_idle() and not can_run_decode_cuda_graph:
+    if (
+        plan_metadata
+        and not batch.forward_mode.is_idle()
+        and not (cuda_graph_runner and cuda_graph_runner.can_run_graph(forward_batch))
+    ):
         init_draft_extend_metadata(forward_batch, draft_model_runner.attn_backend)
     return forward_batch
 
