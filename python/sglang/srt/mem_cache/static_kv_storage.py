@@ -879,9 +879,11 @@ class StaticKVStorage:
         return ()
 
     def entry_wire_key(self, entry: WireEntry) -> Optional[str]:
-        """See `KVStorage.entry_wire_key`: none for a static pool's own
-        entries; a label entry's names the label format, so peers with
-        another format refuse to pair."""
+        """Version KV labels and the recurrent-state record carried by Mamba."""
+        from sglang.srt.disaggregation.base.conn import StateType
+
+        if entry.state_type == StateType.MAMBA:
+            return self._states().mamba_state_wire_key
         label = self._states().labels.get(entry.sub_pool)
         return label.wire_key if label is not None else None
 
@@ -1013,6 +1015,7 @@ class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
     views: Dict[str, Callable[[], Any]]
     wire_entries: Tuple[WireEntry, ...]
     labels: Dict[str, LabelStateEntry]
+    mamba_state_wire_key: Optional[str]
 
 
 def _static_owner_region(token_to_kv_pool) -> Region:
@@ -1557,6 +1560,11 @@ def _static_state_entries(
             dim = state_pool.get_state_dim_per_tensor()
             conv_shard_groups = state_pool.get_state_conv_shard_groups()
             slice_outer_counts = state_pool.get_state_slice_outer_counts()
+            layer_ids = (
+                state_pool.get_state_layer_ids()
+                if hasattr(state_pool, "get_state_layer_ids")
+                else None
+            )
             add(
                 StateType.MAMBA,
                 data_ptrs,
@@ -1565,6 +1573,7 @@ def _static_state_entries(
                 dim,
                 conv_shard_groups,
                 slice_outer_counts,
+                layer_ids,
             )
 
     if isinstance(owner_view, NPUMHATokenToKVPool) and owner_view.is_modelslim_mxfp8:
@@ -1577,6 +1586,8 @@ def _static_state_entries(
     first_label = len(entries)
     labels = {}
     entries.extend((label.state_type, label.region, None) for label in label_entries)
+
+    mamba_state_wire_key = _find_state_canary_wire_key(token_to_kv_pool, state_pool)
 
     regions = {}
     views = {}
@@ -1595,7 +1606,27 @@ def _static_state_entries(
         views=views,
         wire_entries=tuple(wire_entries),
         labels=labels,
+        mamba_state_wire_key=mamba_state_wire_key,
     )
+
+
+def _find_state_canary_wire_key(
+    token_to_kv_pool: object, state_pool: object
+) -> Optional[str]:
+    """Return the versioned state-canary wire key if registered on the MambaPool."""
+    from sglang.srt.kv_canary.state_canary import StaticStateCanarySlotState
+
+    candidates = []
+    if state_pool is not None:
+        candidates.append(state_pool)
+    mamba_pool = getattr(token_to_kv_pool, "mamba_pool", None)
+    if mamba_pool is not None and mamba_pool is not state_pool:
+        candidates.append(mamba_pool)
+    for pool in candidates:
+        for sibling in getattr(pool, "_slot_siblings", ()):
+            if isinstance(sibling, StaticStateCanarySlotState):
+                return sibling.wire_key
+    return None
 
 
 def _kv_shard_rotation_bases(

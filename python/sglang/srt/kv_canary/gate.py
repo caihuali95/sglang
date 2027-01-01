@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Optional, Sequence
 import msgspec
 
 from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
-from sglang.srt.kv_canary.config import HOST_POOL_INCOMPATIBILITY, CanaryMode
+from sglang.srt.kv_canary.config import HOST_POOL_INCOMPATIBILITY
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage, _routed_role_views
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.memory.views import label_routing, label_view_spec
@@ -78,7 +78,6 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
     decode_host_receive_threshold: float = 1.0
     real_kv_hash_mode: RealKvHashMode = RealKvHashMode.NONE
     fold_v_into_fingerprint: bool = False
-    canary_mode: CanaryMode = CanaryMode.LOG
 
     @classmethod
     def from_runtime(cls, *, canary: CanaryConfig, runner) -> CanaryGateConfig:
@@ -142,7 +141,6 @@ class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
             decode_host_receive_threshold=disagg.disaggregation_decode_host_receive_threshold,
             real_kv_hash_mode=canary.real_kv_hash_mode,
             fold_v_into_fingerprint=canary.fold_v_into_fingerprint,
-            canary_mode=canary.mode,
         )
 
 
@@ -498,11 +496,6 @@ def _pool_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
         if any(label_view_spec(leaf).rows != "separate_kv" for leaf in leaves):
             reasons.append("sliding-window attention over MLA has no complete row view")
     elif pairs:
-        if config.canary_mode is CanaryMode.ABORT:
-            reasons.append(
-                "hybrid linear attention with --kv-canary abort: recurrent-state "
-                "verification is not wired yet"
-            )
         reasons.extend(
             _untested_with("hybrid linear attention", config=config, pp=True, spec=True)
         )

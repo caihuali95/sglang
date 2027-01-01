@@ -1364,10 +1364,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.token_to_kv_pool_allocator,
                 get_disagg().disaggregation_decode_retraction_backup,
             )
+            self._verify_retracted_state_canary(req)
 
         move(resumed_reqs, dst)
 
         return resumed_reqs
+
+    def _verify_retracted_state_canary(self, req: Req) -> None:
+        """Read-only verification of a retracted request's restored recurrent state."""
+        canary = self.scheduler.tp_worker.model_runner.canary_manager
+        if canary is None or canary.state_canary is None or not req.kv.holds_mamba:
+            return
+        boundary_len = req.seqlen - 1
+        if boundary_len <= 0:
+            return
+        runner_ids = getattr(self.scheduler.tp_worker.model_runner, "runner_ids", None)
+        slot = req.kv.mamba_pool_idx.unsqueeze(0)
+        if runner_ids is not None and hasattr(self.req_to_token_pool, "state_sub_pool"):
+            slot = runner_ids.state_ids(self.req_to_token_pool.state_sub_pool).ids(slot)
+        canary.state_canary.verify_req_at_boundary(
+            req,
+            slot=slot[0],
+            boundary_len=boundary_len,
+            source="retraction_restore",
+        )
 
     def _init_receiver(self, decode_req: DecodeRequest, prefill_dp_rank: int) -> None:
         decode_req.awaiting_prefill_dp_rank = False
@@ -2780,7 +2800,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         canary = self.scheduler.tp_worker.model_runner.canary_manager
         if canary is None:
             return
-
         from sglang.srt.kv_canary.pd_labels import stamp_fake_transfer_handoff
 
         stamp_fake_transfer_handoff(
@@ -2794,6 +2813,21 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             target_canary=canary,
             draft_worker=self.scheduler.spec_worker,
         )
+        req_to_token_pool = self.tree_cache.req_to_token_pool
+        prompt_len = len(req.origin_input_ids)
+        if canary.state_canary is not None and req.kv.holds_mamba and prompt_len > 0:
+            runner_ids = getattr(
+                self.scheduler.tp_worker.model_runner, "runner_ids", None
+            )
+            slot = req.kv.mamba_pool_idx.unsqueeze(0)
+            if runner_ids is not None and hasattr(req_to_token_pool, "state_sub_pool"):
+                slot = runner_ids.state_ids(req_to_token_pool.state_sub_pool).ids(slot)
+            canary.state_canary.seal_req_at_boundary(
+                req,
+                slot=slot[0],
+                boundary_len=prompt_len,
+                source="fake_transfer",
+            )
 
     def _spec_uses_metadata_tensors(self) -> bool:
         """Whether speculative decoding consumes topk/hidden-state metadata."""
@@ -3028,6 +3062,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 sampling_mask_idx=sampling_mask_idx,
                 sampling_mask_logprobs=sampling_mask_logprobs,
             )
+            if (
+                not _is_fake_transfer(req)
+                and decode_req.prefix_match is not None
+                and decode_req.prefix_match.decode_prefix_len > 0
+            ):
+                canary = self.scheduler.tp_worker.model_runner.canary_manager
+                if canary is not None:
+                    canary.record_decode_prefix_reuse(
+                        decode_req.prefix_match.decode_prefix_len
+                    )
         decode_req.req.cached_tokens = cached_tokens[0].item()
         # The prefill node already reported its prefix-cache hit in
         # cached_tokens[0]. Seed already_computed with it so that
@@ -4117,6 +4161,7 @@ class SchedulerDisaggregationDecodeMixin:
         any_injector = (
             envs.SGLANG_TEST_DISAGG_KV_CHECKSUM_MISMATCH_PROB.get() > 0
             or envs.SGLANG_KV_CANARY_PERTURB_REAL_KV_POST_FORWARD_PROB.get() > 0
+            or envs.SGLANG_KV_CANARY_PERTURB_STATE_POST_FORWARD_PROB.get() > 0
         )
         if envs.SGLANG_IS_IN_CI.get() and not any_injector:
             raise RuntimeError(msg)

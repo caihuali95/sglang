@@ -755,6 +755,94 @@ class TestStateEntryAgreement(CustomTestCase):
                 with _refused(self, "reported no state wire metadata"):
                     check_state_wire(prefill, decode)
 
+    def test_state_canary_wire_recipe_versioning_and_cross_tp_refusal(self):
+        """Versioned recurrent-state canary wire recipes require positive
+        agreement in both directions and refuse hybrid cross-TP pairing."""
+        recipe_a = "kv_canary.state.v2.0123456789abcdef"
+        recipe_b = "kv_canary.state.v2.fedcba9876543210"
+        old_ver = "kv_canary.state.v1.0123456789abcdef"
+        future_ver = "kv_canary.state.v3.0123456789abcdef"
+
+        ours = [["mamba", recipe_a], ["kv_canary", "kv_canary.v2.none"]]
+        check_state_wire(ours, ours)
+
+        # Missing peer wire (None) refused in both directions.
+        for prefill, decode in ((None, ours), (ours, None)):
+            with _refused(self, "reported no state wire metadata"):
+                check_state_wire(prefill, decode)
+
+        # Missing state recipe or different layout digest refused in both directions.
+        no_state_recipe = [["mamba", None], ["kv_canary", "kv_canary.v2.none"]]
+        other_digest = [["mamba", recipe_b], ["kv_canary", "kv_canary.v2.none"]]
+        for theirs in (no_state_recipe, other_digest):
+            for prefill, decode in ((theirs, ours), (ours, theirs)):
+                with _refused(self, "KV canary state recipes"):
+                    check_state_wire(prefill, decode)
+
+        # Unsupported version refused in both directions (even if identical).
+        for bad_ver in (
+            old_ver,
+            future_ver,
+            "kv_canary.state.v2.+123456789abcdef",
+            "kv_canary.state.v2.0123_56789abcdef",
+        ):
+            bad_wire = [["mamba", bad_ver], ["kv_canary", "kv_canary.v2.none"]]
+            for prefill, decode in (
+                (bad_wire, ours),
+                (ours, bad_wire),
+                (bad_wire, bad_wire),
+            ):
+                with _refused(self, "unsupported KV canary state wire recipe"):
+                    check_state_wire(prefill, decode)
+
+        # Static state-canary wire key still distinguishes unified memory mismatch.
+        unified_mamba = [["mamba", "mamba_subpool"], ["kv_canary", "kv_canary.v2.none"]]
+        with _refused(self, "KV canary state recipes"):
+            check_state_wire(ours, unified_mamba)
+
+        # Matching-TP handshake passes; hybrid cross-TP state checking is refused
+        # even when KV labels are identity-only.
+        decode = SimpleNamespace(
+            attn_tp_size=1,
+            pp_size=1,
+            pp_rank=0,
+            is_mla_backend=False,
+            is_hybrid_mla_backend=False,
+            kv_args=SimpleNamespace(
+                state_types=[StateType.MAMBA, StateType.KV_CANARY],
+                state_wire_keys=[recipe_a, "kv_canary.v2.none"],
+                state_window_tails=[None, None],
+            ),
+        )
+        info = PrefillServerInfo(
+            attn_tp_size=1,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=4,
+            kv_cache_dtype="auto",
+            follow_bootstrap_room=True,
+            state_wire=ours,
+        )
+        check = CommonKVManager._check_prefill_canary_labels
+        check(decode, info)
+        with _refused(self, "matching attention TP sizes"):
+            check(decode, dataclasses.replace(info, attn_tp_size=2))
+        with _refused(self, "no recurrent-state canary recipe"):
+            check(decode, dataclasses.replace(info, state_wire=no_state_recipe))
+        with _refused(self, "KV canary state recipes"):
+            CommonKVManager._check_prefill_state_entries(
+                decode, dataclasses.replace(info, state_wire=other_digest)
+            )
+        # Bootstrap emits either one common wire or per-stage wires.
+        decode.pp_size = 2
+        decode.pp_rank = 1
+        info = dataclasses.replace(
+            info, pp_size=2, state_wire=None, state_wires=[ours, None]
+        )
+        with _refused(self, "registers no canary labels"):
+            check(decode, info)
+
     def test_canary_labels_need_a_prefill_that_registers_them(self):
         """A peer without a wire is fine only if decode needs no labels."""
         decode = SimpleNamespace(
@@ -890,6 +978,108 @@ class TestStateEntryAgreement(CustomTestCase):
                 )
                 response = _route_response(server)
                 self.assertLessEqual(set(json.loads(response.text)), older)
+
+    def test_kv_layout_signature_preserves_plain_and_binds_protected_wire_keys(self):
+        """Rolling-upgrade compatibility: EVERY unchanged layout (plain, keyless
+        Mamba, named Mamba, window, and static kv_canary.v2.* label keys) keeps
+        the exact pre-state-canary signature so mixed-version PD checksums still
+        compare in both directions, while new kv_canary.state.v1.* recipes change it."""
+        import hashlib
+
+        from sglang.srt.disaggregation.utils import kv_layout_signature
+
+        def _legacy_sig(kv_args) -> int:
+            layout = (
+                kv_args.page_size,
+                kv_args.kv_cache_dtype_str,
+                kv_args.kv_layout,
+                kv_args.swa_kv_cache_layout,
+                [state_type.value for state_type in kv_args.state_types],
+                list(kv_args.kv_item_lens),
+                [list(lens) for lens in kv_args.state_item_lens],
+                list(getattr(kv_args, "state_window_tails", None) or ()),
+            )
+            raw = hashlib.blake2b(repr(layout).encode(), digest_size=8).digest()
+            return int.from_bytes(raw, "big") >> 1 | 1
+
+        unchanged_cases = [
+            (
+                "no_state",
+                dict(
+                    state_types=[],
+                    state_item_lens=[],
+                    state_window_tails=[],
+                    state_wire_keys=[],
+                ),
+            ),
+            (
+                "mamba_none",
+                dict(
+                    state_types=[StateType.MAMBA],
+                    state_item_lens=[[32]],
+                    state_window_tails=[None],
+                    state_wire_keys=[None],
+                ),
+            ),
+            (
+                "mamba_named",
+                dict(
+                    state_types=[StateType.MAMBA],
+                    state_item_lens=[[32]],
+                    state_window_tails=[None],
+                    state_wire_keys=["mamba"],
+                ),
+            ),
+            (
+                "window_named",
+                dict(
+                    state_types=[StateType.SWA],
+                    state_item_lens=[[32]],
+                    state_window_tails=[128],
+                    state_wire_keys=["window_128"],
+                ),
+            ),
+            (
+                "static_kv_canary_v2_label",
+                dict(
+                    state_types=[StateType.KV_CANARY],
+                    state_item_lens=[[32]],
+                    state_window_tails=[None],
+                    state_wire_keys=["kv_canary.v2.none"],
+                ),
+            ),
+        ]
+        base = dict(
+            page_size=1,
+            kv_cache_dtype_str="bfloat16",
+            kv_layout="nhd",
+            swa_kv_cache_layout=None,
+            kv_item_lens=[64, 64],
+        )
+        for name, extra in unchanged_cases:
+            with self.subTest(case=name):
+                args = SimpleNamespace(**base, **extra)
+                self.assertEqual(kv_layout_signature(args), _legacy_sig(args))
+
+        unprotected_mamba = SimpleNamespace(**base, **unchanged_cases[1][1])
+        protected_a = SimpleNamespace(
+            **{
+                **unprotected_mamba.__dict__,
+                "state_wire_keys": ["kv_canary.state.v2.aaaaaaaaaaaaaaaa"],
+            }
+        )
+        protected_b = SimpleNamespace(
+            **{
+                **unprotected_mamba.__dict__,
+                "state_wire_keys": ["kv_canary.state.v2.bbbbbbbbbbbbbbbb"],
+            }
+        )
+        self.assertNotEqual(
+            kv_layout_signature(protected_a), kv_layout_signature(unprotected_mamba)
+        )
+        self.assertNotEqual(
+            kv_layout_signature(protected_a), kv_layout_signature(protected_b)
+        )
 
 
 if __name__ == "__main__":
