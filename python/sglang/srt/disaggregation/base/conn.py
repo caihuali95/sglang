@@ -408,7 +408,7 @@ class BaseKVReceiver(ABC):
         """
         pass
 
-    def abort(self):
+    def abort(self, reason: str = "Aborted"):
         """
         Abort the current transfer.
         """

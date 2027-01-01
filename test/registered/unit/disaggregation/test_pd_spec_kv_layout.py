@@ -17,7 +17,10 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.negotiation import negotiate_versions
-from sglang.srt.disaggregation.utils import get_spec_kv_layout
+from sglang.srt.disaggregation.utils import (
+    PeerIncompatibilityError,
+    get_spec_kv_layout,
+)
 from sglang.test.test_utils import CustomTestCase, published_topology
 
 PAGE = 64
@@ -138,8 +141,9 @@ class TestSpecKVLayout(CustomTestCase):
                     return_value=prefill_info(remote),
                 ) as get:
                     if error:
+                        # A refusal: only the prefill's requests fail.
                         with self.assertRaisesRegex(
-                            RuntimeError, "Speculative KV layout mismatch"
+                            PeerIncompatibilityError, "Speculative KV layout mismatch"
                         ):
                             manager.try_ensure_parallel_info("prefill:8998")
                         self.assertEqual(manager.prefill_info_table, {})
@@ -157,9 +161,13 @@ class TestSpecKVLayout(CustomTestCase):
                 "sglang.srt.disaggregation.common.conn.requests.get",
                 return_value=prefill_info(None, watermark_policy=remote),
             ):
-                self.assertEqual(
-                    manager.try_ensure_parallel_info("peer"), local == remote
-                )
+                if local == remote:
+                    self.assertTrue(manager.try_ensure_parallel_info("peer"))
+                else:
+                    with self.assertRaisesRegex(
+                        PeerIncompatibilityError, "Watermark policy mismatch"
+                    ):
+                        manager.try_ensure_parallel_info("peer")
                 self.assertEqual("peer" in manager.prefill_info_table, local == remote)
 
     def test_decode_ignores_fields_it_does_not_know(self):
