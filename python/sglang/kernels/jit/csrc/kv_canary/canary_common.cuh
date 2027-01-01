@@ -35,22 +35,122 @@ SGL_DEVICE_HOST uint64_t splitmix64_mix3(uint64_t a, uint64_t b, uint64_t c) {
   return h;
 }
 
-// Folds slot_idx's bytes in one source, 16 aligned bytes at a time as two little-endian words:
-// read_bytes_per_segment of each of its segments in order, or the first 16 bytes of its first segment in partial
-// mode. Matches _compute_real_kv_hash_scalar in kv_canary/verify_ref.py.
+// Combine 8 independent lane accumulators into one deterministic order-sensitive 64-bit hash.
+SGL_DEVICE_HOST uint64_t real_kv_combine_lanes(
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {
+  uint64_t acc = splitmix64(a0);
+  acc = splitmix64(acc ^ a1);
+  acc = splitmix64(acc ^ a2);
+  acc = splitmix64(acc ^ a3);
+  acc = splitmix64(acc ^ a4);
+  acc = splitmix64(acc ^ a5);
+  acc = splitmix64(acc ^ a6);
+  acc = splitmix64(acc ^ a7);
+  return acc;
+}
+
+// Folds slot_idx's bytes in one source using 8 independent splitmix64 lanes
+// indexed by flat 8-byte word position (word_idx & 7) across segments, preserving
+// exact layout invariance across NHD, HND, and vectorized_5d while unlocking
+// 8-way ILP per thread and 8-lane warp parallelism in decode seal.
+// Matches _compute_real_kv_hash_scalar in kv_canary/verify_ref.py.
 SGL_DEVICE uint64_t real_kv_fold_one_source(const RealKvSourceHandle& src, int64_t slot_idx, RealKvHashMode mode) {
   const bool partial = mode == RealKvHashMode::kPartial;
   const int32_t num_segments = partial ? 1 : src.num_segments;
   const int64_t read_bytes = partial ? static_cast<int64_t>(16) : src.read_bytes_per_segment;
-  const uint8_t* slot_bytes = src.tensor + (slot_idx / src.page_size) * src.page_stride_bytes +
-                              (slot_idx % src.page_size) * static_cast<int64_t>(src.token_stride_bytes);
-  uint64_t acc = 0ULL;
+  const uint8_t* slot_bytes = (src.page_size == 1)
+                                  ? (src.tensor + slot_idx * src.page_stride_bytes)
+                                  : (src.tensor + (slot_idx / src.page_size) * src.page_stride_bytes +
+                                     (slot_idx % src.page_size) * static_cast<int64_t>(src.token_stride_bytes));
+  if (!partial && (read_bytes & 63) == 0) {
+    uint64_t a0 = 0ULL, a1 = 0ULL, a2 = 0ULL, a3 = 0ULL;
+    uint64_t a4 = 0ULL, a5 = 0ULL, a6 = 0ULL, a7 = 0ULL;
+    for (int32_t segment = 0; segment < num_segments; ++segment) {
+      const uint8_t* segment_bytes = slot_bytes + static_cast<int64_t>(segment) * src.segment_stride_bytes;
+      // Issue loads for the next stripe while folding the current one.
+      // The eight accumulator chains and the order within each stay unchanged.
+#pragma unroll 2
+      for (int64_t byte_offset = 0; byte_offset < read_bytes; byte_offset += 64) {
+        const uint4* vp = reinterpret_cast<const uint4*>(segment_bytes + byte_offset);
+        const uint4 v0 = __ldg(vp);
+        const uint4 v1 = __ldg(vp + 1);
+        const uint4 v2 = __ldg(vp + 2);
+        const uint4 v3 = __ldg(vp + 3);
+        a0 = splitmix64(a0 ^ (static_cast<uint64_t>(v0.x) | (static_cast<uint64_t>(v0.y) << 32)));
+        a1 = splitmix64(a1 ^ (static_cast<uint64_t>(v0.z) | (static_cast<uint64_t>(v0.w) << 32)));
+        a2 = splitmix64(a2 ^ (static_cast<uint64_t>(v1.x) | (static_cast<uint64_t>(v1.y) << 32)));
+        a3 = splitmix64(a3 ^ (static_cast<uint64_t>(v1.z) | (static_cast<uint64_t>(v1.w) << 32)));
+        a4 = splitmix64(a4 ^ (static_cast<uint64_t>(v2.x) | (static_cast<uint64_t>(v2.y) << 32)));
+        a5 = splitmix64(a5 ^ (static_cast<uint64_t>(v2.z) | (static_cast<uint64_t>(v2.w) << 32)));
+        a6 = splitmix64(a6 ^ (static_cast<uint64_t>(v3.x) | (static_cast<uint64_t>(v3.y) << 32)));
+        a7 = splitmix64(a7 ^ (static_cast<uint64_t>(v3.z) | (static_cast<uint64_t>(v3.w) << 32)));
+      }
+    }
+    return real_kv_combine_lanes(a0, a1, a2, a3, a4, a5, a6, a7);
+  }
+
+  uint64_t lanes[8] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+  uint32_t w_idx = 0u;
   for (int32_t segment = 0; segment < num_segments; ++segment) {
     const uint8_t* segment_bytes = slot_bytes + static_cast<int64_t>(segment) * src.segment_stride_bytes;
     for (int64_t byte_offset = 0; byte_offset < read_bytes; byte_offset += 16) {
-      const uint4 vec = *reinterpret_cast<const uint4*>(segment_bytes + byte_offset);
-      acc = splitmix64(acc ^ (static_cast<uint64_t>(vec.x) | (static_cast<uint64_t>(vec.y) << 32)));
-      acc = splitmix64(acc ^ (static_cast<uint64_t>(vec.z) | (static_cast<uint64_t>(vec.w) << 32)));
+      const uint4 vec = __ldg(reinterpret_cast<const uint4*>(segment_bytes + byte_offset));
+      const uint64_t lo = static_cast<uint64_t>(vec.x) | (static_cast<uint64_t>(vec.y) << 32);
+      const uint64_t hi = static_cast<uint64_t>(vec.z) | (static_cast<uint64_t>(vec.w) << 32);
+      lanes[w_idx & 7u] = splitmix64(lanes[w_idx & 7u] ^ lo);
+      ++w_idx;
+      lanes[w_idx & 7u] = splitmix64(lanes[w_idx & 7u] ^ hi);
+      ++w_idx;
+    }
+  }
+  return real_kv_combine_lanes(lanes[0], lanes[1], lanes[2], lanes[3], lanes[4], lanes[5], lanes[6], lanes[7]);
+}
+
+// 8-lane warp-parallel variant called collaboratively by lanes t in [0, 8) with
+// active mask 0xffu for 1-token-per-request decode sealing (coalesced 64B loads,
+// 8x lower single-slot latency). Bit-exact with real_kv_fold_one_source.
+SGL_DEVICE uint64_t
+real_kv_fold_one_source_warp8(const RealKvSourceHandle& src, int64_t slot_idx, RealKvHashMode mode, uint32_t lane) {
+  const bool partial = mode == RealKvHashMode::kPartial;
+  const int32_t num_segments = partial ? 1 : src.num_segments;
+  const int64_t read_bytes = partial ? static_cast<int64_t>(16) : src.read_bytes_per_segment;
+  if (!partial && (read_bytes & 63) == 0) {
+    const uint8_t* slot_bytes = (src.page_size == 1)
+                                    ? (src.tensor + slot_idx * src.page_stride_bytes)
+                                    : (src.tensor + (slot_idx / src.page_size) * src.page_stride_bytes +
+                                       (slot_idx % src.page_size) * static_cast<int64_t>(src.token_stride_bytes));
+    uint64_t lane_acc = 0ULL;
+    for (int32_t segment = 0; segment < num_segments; ++segment) {
+      const uint8_t* segment_bytes = slot_bytes + static_cast<int64_t>(segment) * src.segment_stride_bytes;
+      for (int64_t byte_offset = 0; byte_offset < read_bytes; byte_offset += 64) {
+        const uint64_t w = __ldg(reinterpret_cast<const uint64_t*>(segment_bytes + byte_offset) + lane);
+        lane_acc = splitmix64(lane_acc ^ w);
+      }
+    }
+    const unsigned long long lane_ull = static_cast<unsigned long long>(lane_acc);
+    const uint64_t a0 = static_cast<uint64_t>(__shfl_sync(0xffu, lane_ull, 0));
+    const uint64_t a1 = static_cast<uint64_t>(__shfl_sync(0xffu, lane_ull, 1));
+    const uint64_t a2 = static_cast<uint64_t>(__shfl_sync(0xffu, lane_ull, 2));
+    const uint64_t a3 = static_cast<uint64_t>(__shfl_sync(0xffu, lane_ull, 3));
+    const uint64_t a4 = static_cast<uint64_t>(__shfl_sync(0xffu, lane_ull, 4));
+    const uint64_t a5 = static_cast<uint64_t>(__shfl_sync(0xffu, lane_ull, 5));
+    const uint64_t a6 = static_cast<uint64_t>(__shfl_sync(0xffu, lane_ull, 6));
+    const uint64_t a7 = static_cast<uint64_t>(__shfl_sync(0xffu, lane_ull, 7));
+    return real_kv_combine_lanes(a0, a1, a2, a3, a4, a5, a6, a7);
+  }
+  return lane == 0u ? real_kv_fold_one_source(src, slot_idx, mode) : 0ULL;
+}
+
+SGL_DEVICE uint64_t real_kv_fold_sources_warp8(
+    const RealKvSourceHandle* sources, int num_sources, int64_t slot_idx, RealKvHashMode mode, uint32_t lane) {
+  if (mode == RealKvHashMode::kNone || num_sources <= 0) {
+    return 0ULL;
+  }
+  uint64_t acc = 0ULL;
+  for (int s = 0; s < num_sources; ++s) {
+    const uint64_t source_hash = real_kv_fold_one_source_warp8(sources[s], slot_idx, mode, lane);
+    if (lane == 0u) {
+      acc = splitmix64(acc ^ source_hash);
     }
   }
   return acc;

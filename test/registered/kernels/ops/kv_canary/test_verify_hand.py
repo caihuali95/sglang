@@ -810,13 +810,13 @@ class TestRealKvHash:
             pytest.param(
                 consts.RealKvHashMode.PARTIAL,
                 _hand_fold_partial,
-                0x6041580849E6407D,
+                0x078B13D2E258C2EA,
                 id="partial",
             ),
             pytest.param(
                 consts.RealKvHashMode.ALL,
                 _hand_fold_all,
-                0x6041580849E6407D,
+                0x078B13D2E258C2EA,
                 id="all",
             ),
         ],

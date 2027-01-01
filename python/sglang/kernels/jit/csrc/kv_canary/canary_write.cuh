@@ -4,6 +4,7 @@
 #include <sgl_kernel/utils.h>   // For RuntimeCheck
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE
+#include <sgl_kernel/warp.cuh>   // For device::warp::reduce_sum
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
@@ -116,13 +117,15 @@ SGL_DEVICE void load_tile_row(const WriteKernelParams& p, WriteTile& tile, uint3
 
 // The tail's half of a new row's label: a row no longer carrying the identity the
 // head stamped was overwritten in between (another chain's head, a stray copy).
-SGL_DEVICE void check_seal(const WriteKernelParams& p, const WriteTile& tile, uint32_t i, int64_t expected_chain_hash) {
-  const int64_t slot = tile.slot[i];
-  const int64_t token = tile.token[i];
-  const int64_t position = tile.position[i];
-  const int64_t stored_token = tile.stored_token[i];
-  const int64_t stored_position = tile.stored_position[i];
-  const int64_t stored_chain_hash = tile.stored_chain_hash[i];
+SGL_DEVICE void check_seal_vals(
+    const WriteKernelParams& p,
+    int64_t slot,
+    int64_t token,
+    int64_t position,
+    int64_t stored_token,
+    int64_t stored_position,
+    int64_t stored_chain_hash,
+    int64_t expected_chain_hash) {
   FailReason fail_reason_bits{};
   if (stored_token != token) {
     fail_reason_bits |= FailReason::kVerifyTokenMismatch;
@@ -148,6 +151,18 @@ SGL_DEVICE void check_seal(const WriteKernelParams& p, const WriteTile& tile, ui
   }
 }
 
+SGL_DEVICE void check_seal(const WriteKernelParams& p, const WriteTile& tile, uint32_t i, int64_t expected_chain_hash) {
+  check_seal_vals(
+      p,
+      tile.slot[i],
+      tile.token[i],
+      tile.position[i],
+      tile.stored_token[i],
+      tile.stored_position[i],
+      tile.stored_chain_hash[i],
+      expected_chain_hash);
+}
+
 // A required row the plan could not resolve: a new row, or the seed of a request's new rows.
 SGL_DEVICE void report_unbound_row(const WriteKernelParams& p, int64_t position, int64_t token, uint64_t prev_hash) {
   record_violation(
@@ -164,13 +179,15 @@ SGL_DEVICE void report_unbound_row(const WriteKernelParams& p, int64_t position,
 }
 
 // The head's checks of one new row, then its identity.
-SGL_DEVICE void stamp_row(const WriteKernelParams& p, const WriteTile& tile, uint32_t i, ChainState& chain) {
-  const int64_t slot = tile.slot[i];
-  const int64_t token = tile.token[i];
-  const int64_t position = tile.position[i];
+SGL_DEVICE void stamp_row_vals(
+    const WriteKernelParams& p,
+    int64_t slot,
+    int64_t token,
+    int64_t position,
+    int64_t expected_token,
+    int64_t expected_position,
+    ChainState& chain) {
   if (p.enable_write_input_assert) {
-    const int64_t expected_token = tile.expected_token[i];
-    const int64_t expected_position = tile.expected_position[i];
     FailReason mismatch_bits{};
     if (token != expected_token) {
       mismatch_bits |= FailReason::kWriteTokenMismatch;
@@ -220,6 +237,17 @@ SGL_DEVICE void stamp_row(const WriteKernelParams& p, const WriteTile& tile, uin
   if (p.num_sources == 0) {
     row[kCanaryFieldRealKvHash] = 0;
   }
+}
+
+SGL_DEVICE void stamp_row(const WriteKernelParams& p, const WriteTile& tile, uint32_t i, ChainState& chain) {
+  stamp_row_vals(
+      p,
+      tile.slot[i],
+      tile.token[i],
+      tile.position[i],
+      p.enable_write_input_assert ? tile.expected_token[i] : 0,
+      p.enable_write_input_assert ? tile.expected_position[i] : 0,
+      chain);
 }
 
 // SEAL selects the pass. Without it the kernel writes each new row's whole
@@ -344,6 +372,228 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
 
   // Each block contributes its non-skipped entry count to slot_run_counter once at exit.
   if (t == 0) {
+    atomicAdd(
+        reinterpret_cast<unsigned long long*>(p.slot_run_counter),
+        static_cast<unsigned long long>(chain.entries_written));
+  }
+}
+
+// Fast zero-shared-memory HEAD stamp kernel for small batches (decode, spec-decode,
+// small extends) when num_sources == 0. Runs 1 single CTA with 1 thread per request,
+// zero shared memory, zero __syncthreads(), and warp-reduced slot_run_counter update.
+__global__ void canary_write_head_fast_kernel(const WriteKernelParams __grid_constant__ p, uint32_t write_req_cap) {
+  const uint32_t r = threadIdx.x;
+  if (r == 0) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(p.kernel_run_counter), 1ULL);
+  }
+
+  uint32_t local_written = 0;
+  const int32_t active = *p.write_num_valid_reqs;
+  if (r < write_req_cap && r < static_cast<uint32_t>(active)) {
+    const int64_t entry_start = p.write_offsets[r];
+    const int64_t entry_end = p.write_offsets[r + 1];
+    const int64_t entry_count = entry_end - entry_start;
+    int64_t* result = p.observations ? p.observations + 2 * r : nullptr;
+    if (entry_count > 0 || result != nullptr) {
+      ChainState chain{};
+      const int64_t seed_slot_idx = p.write_seed_slot_indices[r];
+      chain.prev_hash = compute_slot_hash(p.labels, seed_slot_idx);
+      if (result && result[0] != kObsPadding && result[0] != kObsIncomplete) {
+        if (seed_slot_idx == kUnboundRow || p.prefix_lens[r] < 0) {
+          result[1] = 0;
+          result[0] = kObsIncomplete;
+        } else if (result[0] == kObsPlanned) {
+          result[1] = static_cast<int64_t>(chain.prev_hash);
+          result[0] = kObsStamped;
+        }
+      }
+      if (seed_slot_idx == kUnboundRow && entry_count > 0) {
+        report_unbound_row(p, p.positions[entry_start] - 1, -1, chain.prev_hash);
+      }
+      chain.assert_position = (seed_slot_idx >= 0) && (*p.enable_chain_position_assert != 0);
+      if (chain.assert_position) {
+        chain.prev_position = canary_load_field(p.labels, seed_slot_idx, kCanaryFieldPosition);
+      }
+      for (int64_t idx = entry_start; idx < entry_end; ++idx) {
+        const int64_t slot = p.out_cache_loc[idx];
+        const int64_t token = p.input_ids[idx];
+        const int64_t position = p.positions[idx];
+        if (slot < 0) {
+          if (slot == kUnboundRow) {
+            report_unbound_row(p, position, token, chain.prev_hash);
+          }
+          continue;
+        }
+        ++chain.entries_written;
+        stamp_row_vals(
+            p,
+            slot,
+            token,
+            position,
+            p.enable_write_input_assert ? p.expected_input_tokens[idx] : 0,
+            p.enable_write_input_assert ? p.expected_input_positions[idx] : 0,
+            chain);
+        chain.prev_hash =
+            splitmix64_mix3(chain.prev_hash, static_cast<uint64_t>(token), static_cast<uint64_t>(position));
+      }
+      if (result && result[0] == kObsStamped && chain.entries_written != entry_count) {
+        result[1] = 0;
+        result[0] = kObsIncomplete;
+      }
+      local_written = static_cast<uint32_t>(chain.entries_written);
+    }
+  }
+
+  const uint32_t warp_written = device::warp::reduce_sum<device::kWarpThreads>(local_written);
+  if ((threadIdx.x % device::kWarpThreads) == 0u && warp_written != 0u) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(p.slot_run_counter), static_cast<unsigned long long>(warp_written));
+  }
+}
+
+// Fast zero-shared-memory TAIL seal kernel for decode & small spec-decode batches
+// (num_tokens <= 64). Uses 1 warp (32 threads) per request across bs SMs, zero
+// shared memory, zero __syncthreads(), and a single-thread fast path for entry_count == 1.
+__global__ void canary_write_seal_warp_kernel(const WriteKernelParams __grid_constant__ p) {
+  const uint32_t r = blockIdx.x;
+  const uint32_t t = threadIdx.x;
+
+  if (r == 0 && t == 0) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(p.kernel_run_counter), 1ULL);
+  }
+
+  const int32_t active = *p.write_num_valid_reqs;
+  if (r >= static_cast<uint32_t>(active)) {
+    return;
+  }
+
+  const int64_t entry_start = p.write_offsets[r];
+  const int64_t entry_end = p.write_offsets[r + 1];
+  const int64_t entry_count = entry_end - entry_start;
+  int64_t* result = p.observations ? p.observations + 2 * r : nullptr;
+  if (entry_count <= 0 && !result) {
+    return;
+  }
+
+  if (entry_count == 1) {
+    if (t >= 8) {
+      return;
+    }
+    const int64_t slot = p.out_cache_loc[entry_start];
+    uint64_t real_kv_hash = 0ULL;
+    if (slot >= 0) {
+      real_kv_hash = real_kv_fold_sources_warp8(p.sources, p.num_sources, slot, p.real_kv_hash_mode, t);
+    }
+    if (t != 0) {
+      return;
+    }
+    const int64_t seed_slot_idx = p.write_seed_slot_indices[r];
+    const uint64_t prev_hash = compute_slot_hash(p.labels, seed_slot_idx);
+    if (result && result[0] != kObsPadding && result[0] != kObsIncomplete) {
+      if (seed_slot_idx == kUnboundRow || p.prefix_lens[r] < 0) {
+        result[1] = 0;
+        result[0] = kObsIncomplete;
+      } else if (result[0] == kObsStamped && static_cast<uint64_t>(result[1]) != prev_hash) {
+        result[1] = 0;
+        result[0] = kObsIncomplete;
+      }
+    }
+    int64_t entries_written = 0;
+    if (slot >= 0) {
+      entries_written = 1;
+      const int64_t token = p.input_ids[entry_start];
+      const int64_t position = p.positions[entry_start];
+      const int64_t* row = label_row(p.labels, slot);
+      check_seal_vals(
+          p,
+          slot,
+          token,
+          position,
+          row[kCanaryFieldToken],
+          row[kCanaryFieldPosition],
+          row[kCanaryFieldPrevHash],
+          static_cast<int64_t>(prev_hash));
+      canary_store_field(p.labels, slot, kCanaryFieldRealKvHash, static_cast<int64_t>(real_kv_hash));
+    }
+    if (result && result[0] == kObsStamped) {
+      if (entries_written != 1) {
+        result[1] = 0;
+        result[0] = kObsIncomplete;
+      } else {
+        result[1] = static_cast<int64_t>(compute_slot_hash(p.labels, slot));
+        result[0] = p.prefix_lens[r] + 1;
+      }
+    }
+    if (entries_written != 0) {
+      atomicAdd(
+          reinterpret_cast<unsigned long long*>(p.slot_run_counter), static_cast<unsigned long long>(entries_written));
+    }
+    return;
+  }
+
+  // General warp path for entry_count == 0 or 1 < entry_count <= 64 (e.g. EAGLE/DFLASH).
+  ChainState chain{};
+  if (t == 0) {
+    const int64_t seed_slot_idx = p.write_seed_slot_indices[r];
+    chain.prev_hash = compute_slot_hash(p.labels, seed_slot_idx);
+    if (result && result[0] != kObsPadding && result[0] != kObsIncomplete) {
+      if (seed_slot_idx == kUnboundRow || p.prefix_lens[r] < 0) {
+        result[1] = 0;
+        result[0] = kObsIncomplete;
+      } else if (result[0] == kObsStamped && static_cast<uint64_t>(result[1]) != chain.prev_hash) {
+        result[1] = 0;
+        result[0] = kObsIncomplete;
+      }
+    }
+  }
+
+  for (int64_t tile_start = 0; tile_start < entry_count; tile_start += 32) {
+    const uint32_t tile_len = static_cast<uint32_t>(entry_count - tile_start < 32 ? entry_count - tile_start : 32);
+    if (t == 0) {
+      for (uint32_t i = 0; i < tile_len; ++i) {
+        const int64_t idx = entry_start + tile_start + i;
+        const int64_t slot = p.out_cache_loc[idx];
+        if (slot < 0) {
+          continue;
+        }
+        ++chain.entries_written;
+        const int64_t token = p.input_ids[idx];
+        const int64_t position = p.positions[idx];
+        const int64_t* row = label_row(p.labels, slot);
+        check_seal_vals(
+            p,
+            slot,
+            token,
+            position,
+            row[kCanaryFieldToken],
+            row[kCanaryFieldPosition],
+            row[kCanaryFieldPrevHash],
+            static_cast<int64_t>(chain.prev_hash));
+        chain.prev_hash =
+            splitmix64_mix3(chain.prev_hash, static_cast<uint64_t>(token), static_cast<uint64_t>(position));
+      }
+    }
+    if (t < tile_len) {
+      const int64_t slot = p.out_cache_loc[entry_start + tile_start + t];
+      if (slot >= 0) {
+        const uint64_t real_kv_hash = real_kv_fold_sources(p.sources, p.num_sources, slot, p.real_kv_hash_mode);
+        canary_store_field(p.labels, slot, kCanaryFieldRealKvHash, static_cast<int64_t>(real_kv_hash));
+      }
+    }
+    __syncwarp();
+  }
+
+  if (t == 0 && result && result[0] == kObsStamped) {
+    if (chain.entries_written != entry_count) {
+      result[1] = 0;
+      result[0] = kObsIncomplete;
+    } else {
+      if (entry_count > 0) {
+        result[1] = static_cast<int64_t>(compute_slot_hash(p.labels, p.out_cache_loc[entry_end - 1]));
+      }
+      result[0] = p.prefix_lens[r] + entry_count;
+    }
+  }
+  if (t == 0 && chain.entries_written != 0) {
     atomicAdd(
         reinterpret_cast<unsigned long long*>(p.slot_run_counter),
         static_cast<unsigned long long>(chain.entries_written));
@@ -476,6 +726,23 @@ void canary_write_step_cuda(
       device_);
   p.num_sources = static_cast<int32_t>(num_sources);
   p.real_kv_hash_mode = static_cast<RealKvHashMode>(real_kv_hash_mode);
+
+  // Fast zero-shared-memory paths for small batches (decode, spec-decode, small extends).
+  const int64_t n_tokens = N_tokens.unwrap();
+  if constexpr (!SEAL) {
+    if (p.num_sources == 0 && write_req_capacity <= 256 && n_tokens <= 256) {
+      const uint32_t cap = static_cast<uint32_t>(write_req_capacity);
+      const uint32_t threads = cap == 0 ? 32u : ((cap + 31u) & ~31u);
+      LaunchKernel(1u, threads, device)(canary_write_head_fast_kernel, p, cap);
+      return;
+    }
+  } else {
+    if (n_tokens <= 64) {
+      const uint32_t grid = write_req_capacity == 0 ? 1u : static_cast<uint32_t>(write_req_capacity);
+      LaunchKernel(grid, 32u, device)(canary_write_seal_warp_kernel, p);
+      return;
+    }
+  }
 
   // Grid: one block per write req capacity slot; the kernel early-exits on r >= write_num_valid_reqs[0].
   // Always launch at least one block so the unconditional kernel_run_counter bump runs even when capacity

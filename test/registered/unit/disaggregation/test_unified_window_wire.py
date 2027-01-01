@@ -338,7 +338,7 @@ class TestStaticLabelEntries(CustomTestCase):
                         with _refused(self, "--kv-canary-real-data none"):
                             check(decode, peer)
             if mode is not RealKvHashMode.NONE:
-                key = f"kv_canary.v2.{mode.name.lower()}"
+                key = f"kv_canary.v3.{mode.name.lower()}"
                 self.assertEqual(
                     wire(mla, None, mode, True), [["kv_canary", key + ".k"]]
                 )
@@ -742,6 +742,19 @@ class TestStateEntryAgreement(CustomTestCase):
                     with _refused(self, "KV canary labels"):
                         check_state_wire(prefill, decode)
 
+    def test_protected_kv_canary_refuses_missing_peer_wire_in_both_directions(self):
+        ours = [["kv_canary", "kv_canary.v3.partial.k"]]
+        check_state_wire(None, None)
+        check_state_wire([["swa", None]], None)
+        for other in ([], [["kv_canary"]], [["kv_canary", "kv_canary.v2.partial.k"]]):
+            for p, d in ((ours, other), (other, ours)):
+                with _refused(self, "KV canary labels"):
+                    check_state_wire(p, d)
+        for prefill, decode in ((None, ours), (ours, None)):
+            with self.subTest(prefill=prefill, decode=decode):
+                with _refused(self, "reported no state wire metadata"):
+                    check_state_wire(prefill, decode)
+
     def test_canary_labels_need_a_prefill_that_registers_them(self):
         """A peer without a wire is fine only if decode needs no labels."""
         decode = SimpleNamespace(
@@ -788,7 +801,7 @@ class TestStateEntryAgreement(CustomTestCase):
         for wires in ([stage0], [stage0, None]):
             with (
                 self.subTest(wires=wires),
-                _refused(self, "registers no canary labels"),
+                _refused(self, "reported no state wire metadata"),
             ):
                 check(wires)
         for stage1 in ([["swa", None]], [["swa", None], ["kv_canary", "fmt.all"]]):
@@ -818,12 +831,12 @@ class TestStateEntryAgreement(CustomTestCase):
         """A static canary entry has a non-None wire key, which must report a
         canary mismatch rather than a unified-vs-static pool mismatch."""
         with _refused(self, "KV canary labels"):
-            check_state_wire([["swa", None]], [["kv_canary", "kv_canary.v2.partial.k"]])
+            check_state_wire([["swa", None]], [["kv_canary", "kv_canary.v3.partial.k"]])
         # Matching canary labels still detect a real unified-vs-static mismatch.
         with self.assertRaisesRegex(RuntimeError, "mixed pool kinds"):
             check_state_wire(
-                [["swa", None], ["kv_canary", "kv_canary.v2.partial.k"]],
-                [["swa", "window_16"], ["kv_canary", "kv_canary.v2.partial.k"]],
+                [["swa", None], ["kv_canary", "kv_canary.v3.partial.k"]],
+                [["swa", "window_16"], ["kv_canary", "kv_canary.v3.partial.k"]],
             )
 
     def test_labels_alike_rejects_malformed_wire_keys_even_for_mla(self):
@@ -831,11 +844,14 @@ class TestStateEntryAgreement(CustomTestCase):
 
         for bad in (
             "kv_canary.v1.none",
-            "kv_canary.v3.partial.k",
-            "kv_canary.v2.partial",
+            "kv_canary.v3.none",
+            "kv_canary.v2.partial.k",
+            "kv_canary.v2.all.kv",
+            "kv_canary.v4.partial.k",
+            "kv_canary.v3.partial",
             "kv_canary.v2.none+draft+draft",
             "kv_canary.v2.none.extra",
-            "kv_canary.v2.partial.k.v",
+            "kv_canary.v3.partial.k.v",
             "other.none",
         ):
             with self.subTest(key=bad):

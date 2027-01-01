@@ -383,12 +383,16 @@ def _splitmix64_fold_bytes_scalar(*, raw_bytes: list[int]) -> int:
     padded = raw_bytes + [0] * pad
     num_words = len(padded) // 8
 
-    acc: int = 0
+    lanes = [0] * 8
     for w in range(num_words):
         word: int = 0
         for k in range(8):
             word |= padded[w * 8 + k] << (8 * k)
         word &= U64_MASK
-        acc = splitmix64(acc ^ word)
+        lane = w & 7
+        lanes[lane] = splitmix64(lanes[lane] ^ word)
 
+    acc = splitmix64(lanes[0])
+    for k in range(1, 8):
+        acc = splitmix64(acc ^ lanes[k])
     return acc

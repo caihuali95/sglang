@@ -15,6 +15,7 @@ from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary.verify import (
     CANARY_SLOT_BYTES,
     CanaryLaunchTag,
+    CanaryPass,
     VerifyOrWriteContext,
 )
 from sglang.kernels.ops.kv_canary.write import WritePlan, launch_canary_write_kernel
@@ -55,9 +56,17 @@ _X_VALS = cases_to_x_vals(
     )
 )
 
+# Only HEAD (stamp, seal=False) and TAIL (seal, seal=True) have serving write passes.
+_SERVING_WRITE_TAGS = tuple(
+    CanaryLaunchTag.of(canary_pass=pass_kind, band=band)
+    for band in (0, 1)
+    for pass_kind in (CanaryPass.HEAD, CanaryPass.TAIL)
+)
 _KERNEL_KIND_X_NAMES = ["kernel_kind_name", "enable_write_verify_inputs_name"]
 _KERNEL_KIND_X_VALS = [
-    (tag.name, str(enable)) for tag in CanaryLaunchTag for enable in (False, True)
+    (tag.name, str(enable))
+    for tag in _SERVING_WRITE_TAGS
+    for enable in ((False, True) if tag.canary_pass is CanaryPass.HEAD else (False,))
 ]
 
 
@@ -70,7 +79,7 @@ def _write_num_slots(case: BenchCase) -> int:
         SWA_WINDOW if case.pool_kind == "swa_window_128" else 1,
         case.prefix_len + case.extend_len,
     )
-    return max(2, case.bs * per_req_slots + 1)
+    return max(2, case.bs * per_req_slots + 2)
 
 
 def _build_write_inputs(
@@ -99,13 +108,20 @@ def _build_write_inputs(
         if case.prefix_len == 0:
             write_seed_slots.fill_(-1)
         else:
-            per_req_stride = per_req_slots
+            # Reserve slot 0 as padding; request slots start at 1.
             seeds = (
-                torch.arange(case.bs, dtype=torch.int32, device=device) * per_req_stride
+                torch.arange(case.bs, dtype=torch.int64, device=device) * per_req_slots
                 + case.prefix_len
-                - 1
             )
-            write_seed_slots.copy_(seeds.to(torch.int64))
+            write_seed_slots.copy_(seeds)
+            # Pre-stamp valid seed positions so enable_chain_position_assert
+            # passes with zero violations on clean runs.
+            labels_i64 = canary_buf.view(torch.int64).view(num_slots, 4)
+            labels_i64[seeds, consts.CANARY_FIELD_TOKEN] = 1
+            labels_i64[seeds, consts.CANARY_FIELD_POSITION] = case.prefix_len - 1
+            labels_i64[seeds, consts.CANARY_FIELD_PREV_HASH] = consts.to_signed_int64(
+                consts.canary_chain_initial_hash()
+            )
 
     write_num_valid_reqs = torch.tensor([case.bs], dtype=torch.int32, device=device)
 
@@ -122,18 +138,10 @@ def _build_write_inputs(
         flat_idx = torch.arange(total_entries, device=device, dtype=torch.int64)
         per_req_idx = flat_idx % max(case.extend_len, 1)
         req_idx = flat_idx // max(case.extend_len, 1)
-        per_req_stride = per_req_slots
-        slots = (req_idx * per_req_stride + case.prefix_len + per_req_idx) % max(
-            num_slots, 1
-        )
-        input_ids[:total_entries] = (flat_idx % 32768).to(torch.int64)
+        slots = req_idx * per_req_slots + case.prefix_len + per_req_idx + 1
+        input_ids[:total_entries] = (flat_idx % 32768) + 1
         positions[:total_entries] = (case.prefix_len + per_req_idx).to(torch.int64)
         out_cache_loc[:total_entries] = slots.to(torch.int64)
-
-    if case.pool_kind == "swa_window_128":
-        full_to_swa = torch.arange(num_slots + 1, dtype=torch.int64, device=device)
-        full_to_swa[-1] = -1
-        out_cache_loc = full_to_swa[out_cache_loc]
 
     if mirror_expected_inputs:
         expected_input_tokens = input_ids.clone()
@@ -176,6 +184,7 @@ def _build_context(
     inputs: dict,
     kernel_kind: CanaryLaunchTag,
     hash_mode: consts.RealKvHashMode,
+    include_real_kv: bool,
 ) -> VerifyOrWriteContext:
     return VerifyOrWriteContext(
         canary_buf=inputs["canary_buf"],
@@ -184,10 +193,58 @@ def _build_context(
         violation_write_index=inputs["violation_write_index"],
         slot_run_counter=inputs["slot_run_counter"],
         kernel_run_counter=inputs["kernel_run_counter"],
-        real_kv_sources=inputs["real_kv_sources"],
+        real_kv_sources=inputs["real_kv_sources"] if include_real_kv else (),
         real_kv_hash_mode=hash_mode,
         enable_chain_position_assert=inputs["enable_chain_position_assert"],
     )
+
+
+def _prepare_and_verify_clean(
+    *,
+    inputs: dict,
+    head_context: VerifyOrWriteContext,
+    tail_context: VerifyOrWriteContext,
+    seal: bool,
+    enable_write_input_assert: bool = False,
+) -> None:
+    """Pre-stamp HEAD identity before TAIL seal=True and assert 0 violations."""
+    inputs["violation_write_index"].zero_()
+    launch_canary_write_kernel(
+        context=head_context,
+        plan=inputs["plan"],
+        input_ids=inputs["input_ids"],
+        positions=inputs["positions"],
+        out_cache_loc=inputs["out_cache_loc"],
+        enable_write_input_assert=enable_write_input_assert and not seal,
+        expected_input_tokens=(
+            inputs["expected_input_tokens"]
+            if enable_write_input_assert and not seal
+            else None
+        ),
+        expected_input_positions=(
+            inputs["expected_input_positions"]
+            if enable_write_input_assert and not seal
+            else None
+        ),
+        seal=False,
+    )
+    if seal:
+        launch_canary_write_kernel(
+            context=tail_context,
+            plan=inputs["plan"],
+            input_ids=inputs["input_ids"],
+            positions=inputs["positions"],
+            out_cache_loc=inputs["out_cache_loc"],
+            enable_write_input_assert=False,
+            expected_input_tokens=None,
+            expected_input_positions=None,
+            seal=True,
+        )
+    if int(inputs["violation_write_index"].item()) != 0:
+        raise RuntimeError(
+            f"kv-canary bench_write expected 0 violations on clean pass "
+            f"(seal={seal}), got {int(inputs['violation_write_index'].item())}"
+        )
 
 
 @triton.testing.perf_report(
@@ -195,9 +252,14 @@ def _build_context(
         x_names=_X_NAMES,
         x_vals=_X_VALS,
         line_arg="provider",
-        line_vals=["canary", "naive"],
-        line_names=["canary_write_step", "naive index_copy_"],
-        styles=[("blue", "-"), ("red", "--")],
+        line_vals=["head_stamp", "tail_seal", "head_and_tail", "naive"],
+        line_names=[
+            "canary_head_stamp",
+            "canary_tail_seal",
+            "canary_head_plus_tail",
+            "naive index_copy_",
+        ],
+        styles=[("blue", "-"), ("green", "-"), ("purple", "-."), ("red", "--")],
         ylabel="us",
         plot_name="kv-canary-write-perf",
         args={},
@@ -226,26 +288,88 @@ def benchmark(
     )
     device = torch.device(DEFAULT_DEVICE)
 
-    if provider == "canary":
+    if provider in ("head_stamp", "tail_seal", "head_and_tail"):
         inputs = _build_write_inputs(case, device=device)
         hash_mode_enum = consts.RealKvHashMode[case.hash_mode.upper()]
-        context = _build_context(
+        is_swa = case.pool_kind == "swa_window_128"
+        head_context = _build_context(
             inputs=inputs,
-            kernel_kind=CanaryLaunchTag.HEAD_FULL,
+            kernel_kind=(
+                CanaryLaunchTag.HEAD_SWA if is_swa else CanaryLaunchTag.HEAD_FULL
+            ),
             hash_mode=hash_mode_enum,
+            include_real_kv=False,
+        )
+        tail_context = _build_context(
+            inputs=inputs,
+            kernel_kind=(
+                CanaryLaunchTag.TAIL_SWA if is_swa else CanaryLaunchTag.TAIL_FULL
+            ),
+            hash_mode=hash_mode_enum,
+            include_real_kv=True,
+        )
+        _prepare_and_verify_clean(
+            inputs=inputs,
+            head_context=head_context,
+            tail_context=tail_context,
+            seal=provider in ("tail_seal", "head_and_tail"),
         )
 
-        def fn() -> None:
-            launch_canary_write_kernel(
-                context=context,
-                plan=inputs["plan"],
-                input_ids=inputs["input_ids"],
-                positions=inputs["positions"],
-                out_cache_loc=inputs["out_cache_loc"],
-                enable_write_input_assert=False,
-                expected_input_tokens=inputs["expected_input_tokens"],
-                expected_input_positions=inputs["expected_input_positions"],
-            )
+        if provider == "head_stamp":
+
+            def fn() -> None:
+                launch_canary_write_kernel(
+                    context=head_context,
+                    plan=inputs["plan"],
+                    input_ids=inputs["input_ids"],
+                    positions=inputs["positions"],
+                    out_cache_loc=inputs["out_cache_loc"],
+                    enable_write_input_assert=False,
+                    expected_input_tokens=None,
+                    expected_input_positions=None,
+                    seal=False,
+                )
+
+        elif provider == "tail_seal":
+
+            def fn() -> None:
+                launch_canary_write_kernel(
+                    context=tail_context,
+                    plan=inputs["plan"],
+                    input_ids=inputs["input_ids"],
+                    positions=inputs["positions"],
+                    out_cache_loc=inputs["out_cache_loc"],
+                    enable_write_input_assert=False,
+                    expected_input_tokens=None,
+                    expected_input_positions=None,
+                    seal=True,
+                )
+
+        else:
+
+            def fn() -> None:
+                launch_canary_write_kernel(
+                    context=head_context,
+                    plan=inputs["plan"],
+                    input_ids=inputs["input_ids"],
+                    positions=inputs["positions"],
+                    out_cache_loc=inputs["out_cache_loc"],
+                    enable_write_input_assert=False,
+                    expected_input_tokens=None,
+                    expected_input_positions=None,
+                    seal=False,
+                )
+                launch_canary_write_kernel(
+                    context=tail_context,
+                    plan=inputs["plan"],
+                    input_ids=inputs["input_ids"],
+                    positions=inputs["positions"],
+                    out_cache_loc=inputs["out_cache_loc"],
+                    enable_write_input_assert=False,
+                    expected_input_tokens=None,
+                    expected_input_positions=None,
+                    seal=True,
+                )
 
     else:
         fn = naive_slot_copy_fn(total=_write_entry_count(case), device=device)
@@ -284,15 +408,37 @@ def benchmark_kernel_kind(
     device = torch.device(DEFAULT_DEVICE)
 
     enable_write_verify_inputs = enable_write_verify_inputs_name == "True"
-    inputs = _build_write_inputs(
-        case, device=device, mirror_expected_inputs=enable_write_verify_inputs
-    )
     kernel_kind = CanaryLaunchTag[kernel_kind_name]
+    seal = kernel_kind.canary_pass is CanaryPass.TAIL
+    inputs = _build_write_inputs(
+        case,
+        device=device,
+        mirror_expected_inputs=enable_write_verify_inputs and not seal,
+    )
     hash_mode_enum = consts.RealKvHashMode[case.hash_mode.upper()]
+    head_tag = (
+        CanaryLaunchTag.HEAD_SWA
+        if kernel_kind in (CanaryLaunchTag.HEAD_SWA, CanaryLaunchTag.TAIL_SWA)
+        else CanaryLaunchTag.HEAD_FULL
+    )
+    head_context = _build_context(
+        inputs=inputs,
+        kernel_kind=head_tag,
+        hash_mode=hash_mode_enum,
+        include_real_kv=False,
+    )
     context = _build_context(
         inputs=inputs,
         kernel_kind=kernel_kind,
         hash_mode=hash_mode_enum,
+        include_real_kv=seal,
+    )
+    _prepare_and_verify_clean(
+        inputs=inputs,
+        head_context=head_context,
+        tail_context=context,
+        seal=seal,
+        enable_write_input_assert=enable_write_verify_inputs,
     )
 
     def fn() -> None:
@@ -302,9 +448,18 @@ def benchmark_kernel_kind(
             input_ids=inputs["input_ids"],
             positions=inputs["positions"],
             out_cache_loc=inputs["out_cache_loc"],
-            enable_write_input_assert=enable_write_verify_inputs,
-            expected_input_tokens=inputs["expected_input_tokens"],
-            expected_input_positions=inputs["expected_input_positions"],
+            enable_write_input_assert=enable_write_verify_inputs and not seal,
+            expected_input_tokens=(
+                inputs["expected_input_tokens"]
+                if enable_write_verify_inputs and not seal
+                else None
+            ),
+            expected_input_positions=(
+                inputs["expected_input_positions"]
+                if enable_write_verify_inputs and not seal
+                else None
+            ),
+            seal=seal,
         )
 
     return run_benchmark(fn)
