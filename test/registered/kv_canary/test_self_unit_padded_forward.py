@@ -178,6 +178,18 @@ class TestPaddedForward(CustomTestCase):
         checker = self.manager._single_forward_managers[0].phase_checker
         self.assertEqual(checker._phase.item(), checker._initial_phase)
 
+    def test_idle_without_request_lanes(self):
+        self._init_manager()
+        batch = make_forward_batch(self.device, bs=0, global_num_token_non_padded_cpu=0)
+        batch.forward_mode = ForwardMode.IDLE
+        batch.swa_stores = batch.out_cache_loc
+        before = [band.labels.clone() for band in self.bands]
+        self.assertEqual(self._forward(batch), [[], []])
+        self.assertEqual(slot_counts(self.manager), (0, 0))
+        for band, original in zip(self.bands, before):
+            self.assertTrue(torch.equal(band.labels, original))
+        self.assertEqual(self.log.violation_write_index.item(), 0)
+
     def test_short_window_stores_are_rejected(self):
         for mode in (CanaryMode.LOG, CanaryMode.RAISE):
             with self.subTest(mode=mode):
@@ -231,7 +243,8 @@ class TestPaddedForward(CustomTestCase):
                 self.assertEqual(res, [ends] * 2)
                 for plan in self.manager._workspace.write_plans:
                     self.assertEqual(
-                        plan.write_offsets.tolist(), [0, 3, 4, 4] if n == 1 else [0] * 4
+                        plan.write_offsets[:3].tolist(),
+                        [0, 3, 4] if n == 1 else [0, 0, 0],
                     )
         self.assertEqual(self.log.violation_write_index.item(), 0)
 

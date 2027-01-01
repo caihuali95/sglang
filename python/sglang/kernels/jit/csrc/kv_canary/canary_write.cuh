@@ -600,6 +600,97 @@ __global__ void canary_write_seal_warp_kernel(const WriteKernelParams __grid_con
   }
 }
 
+struct SnapshotDecodeInputsParams {
+  const void* req_pool_indices;
+  const void* input_ids;
+  const void* positions;
+  int64_t* out_req_pool_indices;
+  int64_t* out_prefix_lens;
+  int64_t* out_extend_seq_lens;
+  int64_t* out_input_ids;
+  int64_t* out_positions;
+  int32_t bs;
+  int32_t num_tokens;
+  bool req_is_i64;
+  bool ids_is_i64;
+  bool pos_is_i64;
+};
+
+SGL_DEVICE int64_t load_int_any(const void* ptr, bool is_i64, int32_t idx) {
+  return is_i64 ? static_cast<const int64_t*>(ptr)[idx] : static_cast<int64_t>(static_cast<const int32_t*>(ptr)[idx]);
+}
+
+__global__ void canary_snapshot_decode_inputs_kernel(const SnapshotDecodeInputsParams __grid_constant__ p) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (idx < p.bs) {
+    p.out_req_pool_indices[idx] = load_int_any(p.req_pool_indices, p.req_is_i64, idx);
+    p.out_prefix_lens[idx] = (idx < p.num_tokens) ? load_int_any(p.positions, p.pos_is_i64, idx) : 0;
+    p.out_extend_seq_lens[idx] = 1;
+  }
+  if (idx < p.num_tokens) {
+    p.out_input_ids[idx] = load_int_any(p.input_ids, p.ids_is_i64, idx);
+    p.out_positions[idx] = load_int_any(p.positions, p.pos_is_i64, idx);
+  }
+}
+
+inline void canary_snapshot_decode_inputs_cuda(
+    tvm::ffi::TensorView req_pool_indices,
+    tvm::ffi::TensorView input_ids,
+    tvm::ffi::TensorView positions,
+    tvm::ffi::TensorView out_req_pool_indices,
+    tvm::ffi::TensorView out_prefix_lens,
+    tvm::ffi::TensorView out_extend_seq_lens,
+    tvm::ffi::TensorView out_input_ids,
+    tvm::ffi::TensorView out_positions) {
+  using namespace host;
+
+  SymbolicSize bs = {"bs"};
+  SymbolicSize num_tokens = {"num_tokens"};
+  SymbolicDevice device_;
+  device_.set_options<kDLGPU>();
+
+  TensorMatcher({bs}).with_dtype<int32_t, int64_t>().with_device<kDLGPU>(device_).verify(req_pool_indices);
+  TensorMatcher({num_tokens}).with_dtype<int32_t, int64_t>().with_device<kDLGPU>(device_).verify(input_ids);
+  TensorMatcher({num_tokens}).with_dtype<int32_t, int64_t>().with_device<kDLGPU>(device_).verify(positions);
+  TensorMatcher({bs})
+      .with_dtype<int64_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(out_req_pool_indices)
+      .verify(out_prefix_lens)
+      .verify(out_extend_seq_lens);
+  TensorMatcher({num_tokens})
+      .with_dtype<int64_t>()
+      .with_device<kDLGPU>(device_)
+      .verify(out_input_ids)
+      .verify(out_positions);
+
+  const int32_t n_bs = static_cast<int32_t>(bs.unwrap());
+  const int32_t n_tok = static_cast<int32_t>(num_tokens.unwrap());
+  const int32_t n_max = n_bs > n_tok ? n_bs : n_tok;
+  if (n_max <= 0) {
+    return;
+  }
+
+  SnapshotDecodeInputsParams p{};
+  p.req_pool_indices = req_pool_indices.data_ptr();
+  p.input_ids = input_ids.data_ptr();
+  p.positions = positions.data_ptr();
+  p.out_req_pool_indices = static_cast<int64_t*>(out_req_pool_indices.data_ptr());
+  p.out_prefix_lens = static_cast<int64_t*>(out_prefix_lens.data_ptr());
+  p.out_extend_seq_lens = static_cast<int64_t*>(out_extend_seq_lens.data_ptr());
+  p.out_input_ids = static_cast<int64_t*>(out_input_ids.data_ptr());
+  p.out_positions = static_cast<int64_t*>(out_positions.data_ptr());
+  p.bs = n_bs;
+  p.num_tokens = n_tok;
+  p.req_is_i64 = (req_pool_indices.dtype().bits == 64);
+  p.ids_is_i64 = (input_ids.dtype().bits == 64);
+  p.pos_is_i64 = (positions.dtype().bits == 64);
+
+  constexpr uint32_t kThreads = 128;
+  const uint32_t blocks = static_cast<uint32_t>((n_max + kThreads - 1) / kThreads);
+  LaunchKernel(blocks, kThreads, device_.unwrap())(canary_snapshot_decode_inputs_kernel, p);
+}
+
 // The caller translates out_cache_loc for SWA and uses -1 for skipped entries.
 template <bool SEAL>
 void canary_write_step_cuda(

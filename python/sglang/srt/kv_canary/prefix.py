@@ -87,10 +87,22 @@ class PrefixStep:
 class PrefixObservation:
     step: PrefixStep
     pairs: torch.Tensor
+    candidate_offsets: torch.Tensor | None = None
+    candidate_hashes: torch.Tensor | None = None
 
     def map_device_tensors(self, fn) -> None:
         if self.pairs.device.type != "cpu":
             self.pairs = fn(self.pairs)
+        if (
+            self.candidate_offsets is not None
+            and self.candidate_offsets.device.type != "cpu"
+        ):
+            self.candidate_offsets = fn(self.candidate_offsets)
+        if (
+            self.candidate_hashes is not None
+            and self.candidate_hashes.device.type != "cpu"
+        ):
+            self.candidate_hashes = fn(self.candidate_hashes)
 
 
 class PrefixChecker:
@@ -214,14 +226,18 @@ class PrefixChecker:
             return
         # PP copies before its stage event. Otherwise own a snapshot before
         # replay can reuse the workspace, for the normal result transfer.
-        if async_copy and pairs.device.type != "cpu":
+        if isinstance(pairs, tuple):
+            observation = PrefixObservation(step, *pairs)
+        else:
+            if pairs.shape[-1] == 2 and (not async_copy or pairs.device.type == "cpu"):
+                # Candidate ranges already own their storage.
+                pairs = pairs.clone(memory_format=torch.contiguous_format)
+            observation = PrefixObservation(step, pairs)
+        if async_copy:
             from sglang.srt.utils.device import async_d2h
 
-            pairs = async_d2h(pairs)
-        elif pairs.shape[-1:] == (2,):
-            # Candidate ranges already own their storage.
-            pairs = pairs.clone(memory_format=torch.contiguous_format)
-        result.prefix_observation = PrefixObservation(step, pairs)
+            observation.map_device_tensors(async_d2h)
+        result.prefix_observation = observation
 
     def _error(self, message):
         text = f"kv-canary: prefix error rank={self.rank} {message}"
@@ -263,17 +279,45 @@ class PrefixChecker:
         if step.ends_pending:
             return self._protocol_error(step, "unresolved mixed launch lengths")
         pairs = None
+        ragged_offsets: list[int] | None = None
+        ragged_hashes: list[list[int]] | None = None
         width = 0
         if payload is not None:
             if payload.step is not step:
                 return self._protocol_error(step, "wrong step")
-            if step.speculative and payload.pairs.ndim == 3:
-                width = payload.pairs.shape[-1] - 2
-                if width <= 0:
-                    return self._protocol_error(step, "missing candidate boundaries")
-            if payload.pairs.shape != (len(self.counters), len(step.ends), width + 2):
-                return self._protocol_error(step, "unexpected result shape")
-            pairs = payload.pairs.tolist()
+            is_ragged = (
+                payload.candidate_offsets is not None
+                or payload.candidate_hashes is not None
+            )
+            if is_ragged:
+                if (
+                    not step.speculative
+                    or payload.candidate_offsets is None
+                    or payload.candidate_hashes is None
+                    or tuple(payload.pairs.shape)
+                    != (len(self.counters), len(step.ends), 2)
+                    or tuple(payload.candidate_offsets.shape) != (len(step.ends) + 1,)
+                    or payload.candidate_hashes.ndim != 2
+                    or int(payload.candidate_hashes.shape[0]) != len(self.counters)
+                ):
+                    return self._protocol_error(step, "unexpected result shape")
+                pairs = payload.pairs.tolist()
+                ragged_offsets = payload.candidate_offsets.tolist()
+                ragged_hashes = payload.candidate_hashes.tolist()
+            else:
+                if step.speculative and payload.pairs.ndim == 3:
+                    width = payload.pairs.shape[-1] - 2
+                    if width <= 0:
+                        return self._protocol_error(
+                            step, "missing candidate boundaries"
+                        )
+                if tuple(payload.pairs.shape) != (
+                    len(self.counters),
+                    len(step.ends),
+                    width + 2,
+                ):
+                    return self._protocol_error(step, "unexpected result shape")
+                pairs = payload.pairs.tolist()
         failures = []
         for lane, req in enumerate(batch.launched_reqs):
             cancelled = (
@@ -283,13 +327,25 @@ class PrefixChecker:
             )
             end = step.ends[lane]
             accepted = 0
+            lane_width = width
+            lane_off_start = 0
+            lane_off_valid = True
+            if ragged_offsets is not None and ragged_hashes is not None:
+                lane_off_start = int(ragged_offsets[lane])
+                lane_off_end = int(ragged_offsets[lane + 1])
+                packed_len = len(ragged_hashes[0]) if ragged_hashes else 0
+                if not (0 <= lane_off_start <= lane_off_end <= packed_len):
+                    lane_off_valid = False
+                    lane_width = -1
+                else:
+                    lane_width = lane_off_end - lane_off_start
             if step.speculative:
                 start = (
                     step.output_starts[lane] if step.output_starts is not None else None
                 )
                 if start is not None and start < 0:
                     cancelled = True
-                elif start is not None:
+                elif start is not None and lane_off_valid:
                     # The first input is the previous sample. Normally the new
                     # bonus has no KV, but a streaming turn may keep a written
                     # stop token after trimming the rest of an accepted run.
@@ -304,15 +360,19 @@ class PrefixChecker:
                     accepted = (
                         visible - start if retained is None else retained - first_input
                     )
-                    if (
+                    if lane_width == 0:
+                        # Idle lane in a ragged verify batch: 0 inputs committed.
+                        if accepted == 0 and start > 0:
+                            end = first_input
+                    elif (
                         (
-                            0 < accepted <= width
+                            0 < accepted <= lane_width
                             or (accepted == 0 and req.finished_len == start)
                         )
                         and start > 0
                         and result is not None
                         and result.accept_lens_cpu is not None
-                        and 0 < result.accept_lens_cpu[lane] <= width
+                        and 0 < result.accept_lens_cpu[lane] <= lane_width
                         and accepted <= result.accept_lens_cpu[lane]
                     ):
                         end = first_input + accepted
@@ -330,10 +390,21 @@ class PrefixChecker:
                     row = pairs[band][lane]
                     observed = row[0]
                     if observed >= 0 and step.speculative:
-                        if end < 0 or not 0 <= accepted <= width or observed < width:
+                        if (
+                            not lane_off_valid
+                            or end < 0
+                            or not 0 <= accepted <= lane_width
+                            or observed < lane_width
+                        ):
                             observed = OBS_INCOMPLETE
+                        elif ragged_hashes is not None:
+                            observed = observed - lane_width + accepted
+                            if accepted == lane_width:
+                                bits = row[1]
+                            else:
+                                bits = ragged_hashes[band][lane_off_start + accepted]
                         else:
-                            observed = observed - width + accepted
+                            observed = observed - lane_width + accepted
                             bits = row[1 + accepted]
                     elif not step.speculative:
                         bits = row[1]

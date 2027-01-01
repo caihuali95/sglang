@@ -156,7 +156,8 @@ class _FakeTransferStampCases:
     def _sweep_prefix(self, manager):
         (sweep,) = [
             endpoint
-            for endpoint in manager._endpoints
+            for endpoints in manager._band_endpoints
+            for endpoint in endpoints
             if endpoint.kernel_kind is CanaryLaunchTag.SWEEP_FULL
         ]
         device = self.device

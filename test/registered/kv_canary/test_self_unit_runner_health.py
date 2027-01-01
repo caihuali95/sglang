@@ -224,7 +224,7 @@ class TestKernelRunCounterDeltaCheck(CustomTestCase):
                 config=config,
                 device_state=state,
                 bands=(Mock(),),
-                endpoints=(),
+                band_endpoints=((),),
                 outer_step_counter_getter=lambda: step,
             )
             checker = KernelRunCounterHealthChecker(

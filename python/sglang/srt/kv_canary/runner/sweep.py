@@ -24,13 +24,18 @@ class SweepOrchestrator:
         config: CanaryConfig,
         device_state: CanaryDeviceState,
         bands: tuple[CanaryBand, ...],
-        endpoints: tuple[CanaryEndpoint, ...],
+        band_endpoints: tuple[tuple[CanaryEndpoint, ...], ...],
         outer_step_counter_getter: Callable[[], int],
     ) -> None:
+        if len(band_endpoints) != len(bands):
+            raise ValueError(
+                f"kv-canary: band_endpoints length {len(band_endpoints)} "
+                f"must match bands length {len(bands)}"
+            )
         self._config = config
         self._device_state = device_state
         self._bands = bands
-        self._endpoints = endpoints
+        self._band_endpoints = band_endpoints
         self._outer_step_counter_getter = outer_step_counter_getter
         self._radix_cache: Optional[BasePrefixCache] = None
         self._first_eligible_step: Optional[int] = None
@@ -72,13 +77,15 @@ class SweepOrchestrator:
         self._last_sweep_step = outer_step_counter
 
         violation_log = self._device_state.violation_log
-        for group in self._bands:
+        for group, group_endpoints in zip(
+            self._bands, self._band_endpoints, strict=True
+        ):
             verify_plan = build_verify_plan_radix_sweep(
                 radix_cache=self._radix_cache,
                 band=group,
             )
             launch_endpoints_sweep(
-                endpoints=self._endpoints,
+                endpoints=group_endpoints,
                 group=group,
                 verify_plan=verify_plan,
                 violation_log=violation_log,

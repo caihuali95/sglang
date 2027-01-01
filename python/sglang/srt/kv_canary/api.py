@@ -102,7 +102,6 @@ def install_canary(
         is_eagle_draft_decode=model_runner.is_draft_worker,
         runner_label=runner_label,
     )
-
     _attach_to_model_runner(model_runner=model_runner, manager=manager)
 
     # Single-line summary of every knob that controls canary behavior at boot time.

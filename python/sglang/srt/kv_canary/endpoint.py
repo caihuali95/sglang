@@ -54,6 +54,7 @@ class CanaryEndpoint:
         violation_log: ViolationLog,
         real_kv_hash_mode: RealKvHashMode,
         skip_unknown_stored_token: bool = False,
+        skip_verify: bool = False,
     ) -> None:
         """``skip_unknown_stored_token``: this forward's rows can hold its
         draft's own guesses, labelled unknown; only they skip the token check."""
@@ -62,18 +63,19 @@ class CanaryEndpoint:
                 f"kv-canary: launch_per_forward not supported on sweep endpoint {self.kernel_kind.name}"
             )
 
-        verify_context = self._make_verify_or_write_context(
-            violation_log=violation_log,
-            real_kv_hash_mode=real_kv_hash_mode,
-            slot_run_counter=self.verify_slot_counter_view,
-        )
-        launch_canary_verify_kernel(
-            context=verify_context,
-            plan=verify_plan,
-            check_verify_expected_token=enable_verify_token_assert,
-            check_fingerprint=self._seals,
-            skip_unknown_stored_token=skip_unknown_stored_token,
-        )
+        if not skip_verify:
+            verify_context = self._make_verify_or_write_context(
+                violation_log=violation_log,
+                real_kv_hash_mode=real_kv_hash_mode,
+                slot_run_counter=self.verify_slot_counter_view,
+            )
+            launch_canary_verify_kernel(
+                context=verify_context,
+                plan=verify_plan,
+                check_verify_expected_token=enable_verify_token_assert,
+                check_fingerprint=self._seals,
+                skip_unknown_stored_token=skip_unknown_stored_token,
+            )
         write_context = self._make_verify_or_write_context(
             violation_log=violation_log,
             real_kv_hash_mode=real_kv_hash_mode,

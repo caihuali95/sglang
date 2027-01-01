@@ -44,6 +44,8 @@ The ordinary result costs 16 bytes per active request per target band. Speculati
 
 Set `SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT=1` to identify individual wrong token IDs. Each manager copies the packed token history to the accelerator once per active outer step. Inner forwards share that snapshot. It also compares known draft inputs at their shifted positions. Multi-layer draft guesses marked unknown have no authoritative ID to compare. Leave this setting off to avoid the history transfer.
 
+Keep `SGLANG_KV_CANARY_DRAFT_VERIFY_STRIDE=1` to verify every draft step. Larger values sample uncaptured draft prefix checks for EAGLE. Corruption overwritten between samples can go undetected. Captured EAGLE decode graphs retain full verification on every replay.
+
 ## Estimate GPU memory
 
 Budget 32 bytes per physical slot in each band, including reserved slots. Before the layer routes are known, sizing allows for a full-attention band on each draft. A window-only draft can therefore reserve more memory than its labels use. Each forward borrows attention’s physical slot IDs or page table. A shared prefix still needs checking for every request that uses it.

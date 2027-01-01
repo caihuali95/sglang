@@ -75,6 +75,23 @@ class WritePlan:
             write_num_valid_reqs=torch.empty(1, dtype=torch.int32, device=device),
         )
 
+    def slice_lanes(self, lanes: int) -> WritePlan:
+        """Return a contiguous leading-lane view without allocating."""
+        cap = int(self.write_seed_slot_indices.shape[0])
+        if lanes == cap:
+            return self
+        return WritePlan(
+            write_offsets=self.write_offsets[: lanes + 1],
+            write_seed_slot_indices=self.write_seed_slot_indices[:lanes],
+            write_num_valid_reqs=self.write_num_valid_reqs,
+            observations=(
+                None if self.observations is None else self.observations[:lanes]
+            ),
+            prefix_lens=(
+                None if self.prefix_lens is None else self.prefix_lens[:lanes]
+            ),
+        )
+
     def zero_for_testing_(self) -> WritePlan:
         """WARN: ONLY use it when testing plan kernel. Do not use it when testing verify or
         write kernel to avoid hiding bugs."""
@@ -274,7 +291,36 @@ def _jit_canary_write_module(seal: bool) -> Module:
         cuda_wrappers=[
             ("canary_write_step_cuda", f"canary::canary_write_step_cuda<{args}>"),
             ("extend_prefix_host", "canary::extend_prefix_host"),
+            (
+                "canary_snapshot_decode_inputs_cuda",
+                "canary::canary_snapshot_decode_inputs_cuda",
+            ),
         ],
+    )
+
+
+def launch_canary_snapshot_decode_inputs(
+    *,
+    req_pool_indices: torch.Tensor,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    out_req_pool_indices: torch.Tensor,
+    out_prefix_lens: torch.Tensor,
+    out_extend_seq_lens: torch.Tensor,
+    out_input_ids: torch.Tensor,
+    out_positions: torch.Tensor,
+) -> None:
+    """Single-CTA fused decode snapshot for PlanInput (replaces 8 Memset/copy/fill launches)."""
+    module = _jit_canary_write_module(False)
+    module.canary_snapshot_decode_inputs_cuda(
+        req_pool_indices,
+        input_ids,
+        positions,
+        out_req_pool_indices,
+        out_prefix_lens,
+        out_extend_seq_lens,
+        out_input_ids,
+        out_positions,
     )
 
 

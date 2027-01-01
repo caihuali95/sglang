@@ -40,20 +40,39 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     last_written_rows: torch.Tensor | None
     expected_inputs: ExpectedInputs | None
 
-    def checks(self, band: int, rows: PhysicalRows, first_slot: int) -> ForwardChecks:
+    def checks(
+        self,
+        band: int,
+        rows: PhysicalRows,
+        first_slot: int,
+        lanes: int | None = None,
+        enable: torch.Tensor | None = None,
+    ) -> ForwardChecks:
         """Bind this band's scratch to the IDs selected for this forward."""
+        row_layout = (
+            self.row_layout[band] if lanes is None else self.row_layout[band, :lanes]
+        )
+        offsets = (
+            self.offsets[band] if lanes is None else self.offsets[band, : lanes + 1]
+        )
+        history_offsets = (
+            self.history_offsets if lanes is None else self.history_offsets[: lanes + 1]
+        )
+        observations = self.write_plans[band].observations
+        if observations is not None and lanes is not None:
+            observations = observations[:lanes]
         return ForwardChecks(
             rows=rows,
             first=first_slot,
             reference_limit=self.reference_limits[band],
-            row_layout=self.row_layout[band],
-            observations=self.write_plans[band].observations,
-            offsets=self.offsets[band],
+            row_layout=row_layout,
+            observations=observations,
+            offsets=offsets,
             verify_num_valid=self.verify_num_valid[band],
-            enable=self.enable[band],
+            enable=self.enable[band] if enable is None else enable,
             token_shift=self.token_shifts[band],
             verify_expected_tokens=self.history,
-            history_offsets=self.history_offsets,
+            history_offsets=history_offsets,
         )
 
     @classmethod

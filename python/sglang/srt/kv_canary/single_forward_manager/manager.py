@@ -34,6 +34,7 @@ from sglang.srt.model_executor.forward_context import (
     has_forward_context,
 )
 from sglang.srt.runtime_context import get_spec
+from sglang.srt.utils import is_device_stream_capturing
 from sglang.srt.utils.phase_checker import SimplePhaseChecker
 
 if TYPE_CHECKING:
@@ -47,18 +48,12 @@ class _SingleForwardPhase(IntEnum):
     AFTER_POST_MAYBE_IN = 3
 
 
-def _torch_reduce_minimum(tensors: list[torch.Tensor]) -> torch.Tensor:
-    out = tensors[0]
-    for t in tensors[1:]:
-        out = torch.minimum(out, t)
-    return out
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PreparedForward:
     """The borrowed rows and saved inputs shared by HEAD, TAIL and canary info."""
 
     verify_plans: tuple[ForwardChecks, ...]
+    write_plans: tuple[WritePlan, ...]
     # Per band, the label row of each new token as resolved before the forward.
     write_rows: tuple[torch.Tensor, ...]
     inputs: PlanInput
@@ -74,7 +69,7 @@ class SingleForwardManager:
         device: torch.device,
         device_state: CanaryDeviceState,
         bands: tuple[CanaryBand, ...],
-        endpoints: tuple[CanaryEndpoint, ...],
+        band_endpoints: tuple[tuple[CanaryEndpoint, ...], ...],
         table_shape: tuple[int, int],
         swa_window_size: int,
         backend_provider,
@@ -84,11 +79,17 @@ class SingleForwardManager:
         token_oracle_manager: Optional[TokenOracleManager],
         swa_divergence_report: Optional[SwaDivergenceReporter],
         is_eagle_draft_decode: bool,
+        outer_step_counter_getter=None,
     ) -> None:
         self._config = config
         self._device_state = device_state
+        if len(band_endpoints) != len(bands):
+            raise ValueError(
+                f"kv-canary: band_endpoints length {len(band_endpoints)} "
+                f"must match bands length {len(bands)}"
+            )
         self._bands = bands
-        self._endpoints = endpoints
+        self._band_endpoints = band_endpoints
         self._table_shape = table_shape
         self._swa_window_size = swa_window_size
         self._token_oracle_manager: Optional[TokenOracleManager] = token_oracle_manager
@@ -96,6 +97,7 @@ class SingleForwardManager:
             swa_divergence_report
         )
         self._is_eagle_draft_decode: bool = is_eagle_draft_decode
+        self._outer_step_counter_getter = outer_step_counter_getter
         self._num_label_rows = tuple(num_label_rows(band.labels) for band in bands)
         # Only later multi-layer EAGLE steps label their own guesses. Only
         # those steps may skip an unknown stored token during verification.
@@ -215,7 +217,10 @@ class SingleForwardManager:
         if self._snapshot is None:
             self.snapshot(forward_batch)
         inputs, self._snapshot = self._snapshot, None
-        write_plans = self._workspace.write_plans
+        plan_lanes = int(inputs.req_pool_indices.shape[0])
+        write_plans = tuple(
+            wp.slice_lanes(plan_lanes) for wp in self._workspace.write_plans
+        )
         verify_plans = []
         if backend is None:
             backend = (
@@ -252,7 +257,13 @@ class SingleForwardManager:
                     sub_pool=group.sub_pool
                     or (IdSpaceKind.SLIDING_WINDOW if window else IdSpaceKind.FULL),
                 )
-            verify_plan = self._workspace.checks(group_idx, rows, group.first_slot)
+            verify_plan = self._workspace.checks(
+                group_idx,
+                rows,
+                group.first_slot,
+                lanes=plan_lanes,
+                enable=self._verify_enabled if group_idx == 0 else None,
+            )
             invoke_plan(
                 plan_input=inputs,
                 verify_plan=verify_plan,
@@ -275,6 +286,7 @@ class SingleForwardManager:
         )
         self._resolved = PreparedForward(
             verify_plans=tuple(verify_plans),
+            write_plans=write_plans,
             write_rows=write_rows,
             inputs=inputs,
         )
@@ -294,13 +306,14 @@ class SingleForwardManager:
             oracle = self._workspace.expected_inputs.slice(
                 resolved.inputs.positions.numel()
             )
+        skip_verify = self._should_skip_draft_verify(forward_batch)
         for group_idx, group in enumerate(self._bands):
             launch_endpoints_per_forward(
-                endpoints=self._endpoints,
+                endpoints=self._band_endpoints[group_idx],
                 group=group,
                 tag_filter=_is_head_tag,
                 verify_plan=resolved.verify_plans[group_idx],
-                write_plan=self._workspace.write_plans[group_idx],
+                write_plan=resolved.write_plans[group_idx],
                 write_rows=resolved.write_rows[group_idx],
                 inputs=resolved.inputs,
                 expected_inputs=oracle,
@@ -308,6 +321,7 @@ class SingleForwardManager:
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
                 enable_verify_token_assert=self._config.enable_verify_token_assert,
                 skip_unknown_stored_token=self._guess_token_offset is not None,
+                skip_verify=skip_verify,
             )
         return resolved
 
@@ -350,13 +364,14 @@ class SingleForwardManager:
         )
 
         violation_log = self._device_state.violation_log
+        skip_verify = self._should_skip_draft_verify(forward_batch)
         for group_idx, group in enumerate(self._bands):
             launch_endpoints_per_forward(
-                endpoints=self._endpoints,
+                endpoints=self._band_endpoints[group_idx],
                 group=group,
                 tag_filter=_is_tail_tag,
                 verify_plan=pre_ops_output.verify_plans[group_idx],
-                write_plan=self._workspace.write_plans[group_idx],
+                write_plan=pre_ops_output.write_plans[group_idx],
                 write_rows=pre_ops_output.write_rows[group_idx],
                 inputs=pre_ops_output.inputs,
                 expected_inputs=None,
@@ -364,12 +379,31 @@ class SingleForwardManager:
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
                 enable_verify_token_assert=self._config.enable_verify_token_assert,
                 skip_unknown_stored_token=self._guess_token_offset is not None,
+                skip_verify=skip_verify,
             )
 
-        verify_plan_enable_combined = _torch_reduce_minimum(
-            [x.enable for x in pre_ops_output.verify_plans]
+        # Band zero wrote its enable flag directly into the step status.
+        # Only combine it with other bands once both passes have read it.
+        for plan in pre_ops_output.verify_plans[1:]:
+            torch.minimum(self._verify_enabled, plan.enable, out=self._verify_enabled)
+
+    def _should_skip_draft_verify(self, forward_batch: ForwardBatch) -> bool:
+        stride = self._config.draft_verify_stride
+        if (
+            stride <= 1
+            or not self._is_eagle_draft_decode
+            or not forward_batch.forward_mode.is_decode()
+        ):
+            return False
+        device = self._verify_enabled.device
+        if device.type != "cpu" and is_device_stream_capturing(device):
+            return False
+        step = (
+            self._outer_step_counter_getter()
+            if self._outer_step_counter_getter is not None
+            else 0
         )
-        self._verify_enabled.copy_(verify_plan_enable_combined)
+        return (step % stride) != 0
 
     def post_ops_outside_graph(self) -> None:
         self._phase_checker.update(

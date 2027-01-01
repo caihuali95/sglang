@@ -58,6 +58,14 @@ class RaggedVerifyLayout(msgspec.Struct, frozen=True):
     # Per-row upper bound (capped padded variant); rows never exceed it, so
     # dense [bs, cap] consumers stay in bounds. None = full-coverage variant.
     cap: Optional[int] = None
+    # Un-inflated per-request verify lengths (zero for graph-padded slots)
+    # staged alongside a bucket-padded capture layout so exact-token consumers
+    # never absorb leftover tier padding into the last live request when
+    # live.bs == cap_layout.bs.
+    live_verify_lens: Optional[torch.Tensor] = None
+
+    def with_live_verify_lens(self) -> RaggedVerifyLayout:
+        return msgspec.structs.replace(self, live_verify_lens=self.verify_lens.clone())
 
     def __post_init__(self) -> None:
         if self.verify_lens_cpu is None:
