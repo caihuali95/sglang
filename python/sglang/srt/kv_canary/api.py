@@ -99,7 +99,10 @@ def install_canary(
         req_to_token_pool_size=model_runner.req_to_token_pool.size,
         max_seq_len_per_req=model_runner.req_to_token_pool.row_width,
     )
-    swa_window_size = model_runner.sliding_window_size or 0
+    swa_window_size = effective_swa_window_size(
+        getattr(model_runner, "model", None),
+        model_runner.sliding_window_size or 0,
+    )
     speculative_num_steps = int(get_spec().speculative_num_steps or 1)
     runner_label = _runner_label(model_runner)
     manager = CanaryManager(
@@ -182,6 +185,29 @@ def install_canary(
         speculative_num_steps,
     )
     return manager
+
+
+def effective_swa_window_size(model: object, base_window_size: int) -> int:
+    """Resolve the earliest cached prefix span any SWA layer reads before HEAD.
+
+    Block-anchored SWA layers (``window_anchor_at_start=True``) read one cached
+    row older than ``layer.sliding_window_size``; sharing the same bound helper
+    as ``FlashAttentionBackend`` keeps canary verification exact without a
+    second page table.
+    """
+    window = int(base_window_size or 0)
+    if model is None or not hasattr(model, "modules"):
+        return window
+    for layer in model.modules():
+        if getattr(layer, "window_anchor_at_start", False):
+            layer_window = getattr(layer, "sliding_window_size", -1)
+            if isinstance(layer_window, int) and layer_window >= 0:
+                from sglang.srt.layers.attention.flashattention_backend import (
+                    anchored_window_prefix_len,
+                )
+
+                window = max(window, anchored_window_prefix_len(layer_window))
+    return window
 
 
 def _runner_label(model_runner: ModelRunner) -> str:
