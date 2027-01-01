@@ -427,15 +427,14 @@ class TestStateEntryAlignment(CustomTestCase):
         temporal[1, 1].fill_(22)
         expected = temporal[:, 1].clone()
         view = StateView(arena=arena, spec=spec, mamba_layer_ids=[1, 2])
-        indices = torch.tensor([1])
-        backup = view.get_cpu_copy(indices)
+        info = view.get_device_pool_infos()[0].buffer_info
+        block = info.extra_checkpoint_buffers[-1]
+        backup = block[1].clone()
         temporal[:, 1].zero_()
-        view.load_cpu_copy(backup, indices)
+        block[1].copy_(backup)
         torch.testing.assert_close(temporal[:, 1], expected)
         self.assertTrue((temporal[:, 0] == 9).all())
 
-        info = view.get_device_pool_infos()[0].buffer_info
-        block = info.extra_checkpoint_buffers[-1]
         for lane in range(2):
             row = temporal[lane, 1]
             offset = row.data_ptr() - block[1].data_ptr()

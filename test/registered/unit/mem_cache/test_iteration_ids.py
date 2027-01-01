@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.kv.alloc.iteration_ids import TokenSpan
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.unit import draft_owner
 from sglang.srt.mem_cache.layout.fused_draft import (
     FusedDraftPlacement,
 )
@@ -147,8 +148,9 @@ class TestIterationIds(CustomTestCase):
         draft_pool = DraftMHAView(
             arena=pool,
             host_spec=pool.spec("full"),
+            layout=pool.unit_layout("full"),
+            owner=draft_owner(0),
             layer_lanes={0: 0},
-            page_size=_PS,
         )
         # Every runner of one server shares the target's req_to_token.
         self.req_to_token = torch.zeros((4, 16), dtype=torch.int32)
