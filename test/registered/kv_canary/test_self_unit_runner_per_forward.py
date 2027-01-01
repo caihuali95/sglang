@@ -54,6 +54,30 @@ register_amd_ci(est_time=45, suite="extra-a-test-1-gpu-small-amd")
 
 
 class TestManagerPerForward(CanaryManagerTestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_decode_results_outlive_status_ring_reuse(self) -> None:
+        manager = make_manager(device=self.device)
+        queue = manager._delayed_status
+        saved = []
+        statuses = []
+        for step in range(2 * queue._ring_size + 1):
+            n = 1 + step % 2
+            batch = SimpleNamespace(forward_mode=ForwardMode.DECODE, batch_size=n)
+            queue._source.fill_(step)
+            manager._workspace.observations.fill_(step + 100)
+            status = manager._snapshot_decode_result(batch)
+            statuses.extend(queue.step_nonblocking(meta=step, snapshot=status))
+            manager._outer_step_counter += 1
+            self.assertIsNone(manager.prefix_result(step - 1, n))
+            saved.append(manager.prefix_result(step, n))
+            manager._workspace.observations.fill_(-1)
+
+        statuses.extend(queue.drain_all())
+        self.assertEqual(statuses, [([i, i], i) for i in range(len(saved))])
+        for i, (host, done) in enumerate(saved):
+            done.synchronize()
+            self.assertEqual(host.tolist(), [[[i + 100] * 2] * (1 + i % 2)])
+
     def test_per_forward_orchestrates_plan_head_tail(self) -> None:
         """Verify per-forward execution launches plan, head/tail verify kernels, and write kernels in order."""
         calls: list[object] = []

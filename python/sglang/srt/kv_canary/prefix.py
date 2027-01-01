@@ -404,6 +404,12 @@ class PrefixChecker:
             result.prefix_observation = None
             return
         if isinstance(pairs, tuple):
+            if len(pairs) == 2:
+                host, event = pairs
+                result.prefix_observation = PrefixObservation(
+                    step, host, copy_done=event
+                )
+                return
             observation = PrefixObservation(step, *pairs)
         elif pairs.shape[-1] == 2:
             # The next replay reuses this view. Copy directly into a leased
