@@ -6,6 +6,7 @@ from sglang.kernels.ops.kv_canary.consts import FailReason
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.endpoint import is_sweep_tag
+from sglang.srt.kv_canary.metrics import CanaryMetricsSink
 from sglang.srt.kv_canary.state import CanaryDeviceState
 
 logger = logging.getLogger(__name__)
@@ -24,11 +25,19 @@ class ViolationReporter:
         *,
         config: CanaryConfig,
         device_state: CanaryDeviceState,
+        runner_label: str = "target",
+        metrics_sink: CanaryMetricsSink | None = None,
     ) -> None:
         self._config = config
         self._device_state = device_state
+        self._runner_label = runner_label
+        self._metrics_sink = metrics_sink
         self._raised: bool = False
         self._last_logged_write_index: int = 0
+        self._last_observed_write_index: int = 0
+
+    def attach_metrics_sink(self, sink: CanaryMetricsSink) -> None:
+        self._metrics_sink = sink
 
     @property
     def is_raised(self) -> bool:
@@ -42,7 +51,25 @@ class ViolationReporter:
             return
         ring = self._device_state.violation_log.violation_ring
         ring_capacity = int(ring.shape[0])
+        if (
+            self._metrics_sink is not None
+            and write_index > self._last_observed_write_index
+        ):
+            delta_total = write_index - self._last_observed_write_index
+            self._metrics_sink.record_violation(
+                runner=self._runner_label, kind="gpu_slot", count=delta_total
+            )
+            prev_dropped = max(0, self._last_observed_write_index - ring_capacity)
+            curr_dropped = max(0, write_index - ring_capacity)
+            if curr_dropped > prev_dropped:
+                self._metrics_sink.record_skipped(
+                    runner=self._runner_label,
+                    reason="ring_dropped",
+                    count=curr_dropped - prev_dropped,
+                )
+            self._last_observed_write_index = write_index
         if start > ring_capacity:
+            self._last_logged_write_index = write_index
             return
         if start == ring_capacity:
             # The previous sample filled the ring exactly. No new row can carry

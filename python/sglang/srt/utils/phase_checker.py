@@ -48,6 +48,8 @@ class SimplePhaseChecker:
         )
         self._enable_assert_device = torch.zeros(1, dtype=torch.int32, device=device)
         self._caller_tag_registry: dict[str, int] = {}
+        self._use_cuda_jit = self._phase.is_cuda and torch.version.hip is None
+        self._cuda_fn = None
 
     def enable_assert(self) -> None:
         """Reset phase to initial_phase, then enable the device-side assert."""
@@ -65,13 +67,33 @@ class SimplePhaseChecker:
         next_phase: int | IntEnum,
         caller_name: str = "",
     ) -> None:
-        caller_tag = self._resolve_caller_tag(caller_name)
+        tag = self._caller_tag_registry.get(caller_name)
+        if tag is None:
+            tag = self._resolve_caller_tag(caller_name)
+        if self._use_cuda_jit:
+            cuda_fn = self._cuda_fn
+            if cuda_fn is None:
+                from sglang.kernels.ops.kv_canary.verify import (
+                    _jit_canary_checks_module,
+                )
+
+                cuda_fn = _jit_canary_checks_module().canary_phase_check_cuda
+                self._cuda_fn = cuda_fn
+
+            cuda_fn(
+                self._phase,
+                self._enable_assert_device,
+                int(expect_phase),
+                int(next_phase),
+                tag,
+            )
+            return
         _phase_check_kernel[(1,)](
             self._phase,
             self._enable_assert_device,
             EXPECT_PHASE=int(expect_phase),
             NEXT_PHASE=int(next_phase),
-            CALLER_TAG=caller_tag,
+            CALLER_TAG=tag,
         )
 
     def reset_to_idle(self) -> None:

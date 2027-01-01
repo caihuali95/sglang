@@ -46,6 +46,7 @@ class KernelRunCounterHealthChecker:
         self._handler.step(
             compute_on_device=self._compute_on_device,
             postprocess_on_host=self._postprocess_on_host,
+            blocking=False,
         )
 
     def drain(self) -> None:
@@ -81,7 +82,7 @@ class KernelRunCounterHealthChecker:
         counters = sample["counters"]
         sampled_step = sample["sampled_step"]
         delta = counters - self._prev_counters_host
-        self._prev_counters_host = counters
+        self._prev_counters_host.copy_(counters)
         due = sample["expected_due_sweeps"]
         sweep_delta = due - self._prev_due_sweeps
         self._prev_due_sweeps = due

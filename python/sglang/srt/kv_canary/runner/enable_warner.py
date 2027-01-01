@@ -2,21 +2,42 @@ from __future__ import annotations
 
 import logging
 
+from sglang.srt.kv_canary.metrics import CanaryMetricsSink
+
 logger = logging.getLogger(__name__)
 
 
 class CanaryEnableWarner:
-    def __init__(self, *, verify_capacity: int) -> None:
+    def __init__(
+        self,
+        *,
+        verify_capacity: int,
+        runner_label: str = "target",
+        metrics_sink: CanaryMetricsSink | None = None,
+    ) -> None:
         self._verify_capacity = verify_capacity
+        self._runner_label = runner_label
+        self._metrics_sink = metrics_sink
         self._overflow_count_total: int = 0
 
-    def tick(self, previous_enable: int) -> None:
+    def attach_metrics_sink(self, sink: CanaryMetricsSink) -> None:
+        self._metrics_sink = sink
+
+    def tick(self, previous_enable: int | None) -> None:
         if previous_enable == -1:
+            if self._metrics_sink is not None:
+                self._metrics_sink.record_skipped(
+                    runner=self._runner_label, reason="malformed"
+                )
             logger.error(
                 "kv-canary: malformed request indices or lengths, skipped verification and label writes"
             )
         elif previous_enable == 0:
             self._overflow_count_total += 1
+            if self._metrics_sink is not None:
+                self._metrics_sink.record_skipped(
+                    runner=self._runner_label, reason="overflow"
+                )
             logger.warning(
                 "kv-canary: per-forward verify skipped this step due to overflow "
                 "(total=%d, capacity=%d); check ServerArgs / pool sizing",

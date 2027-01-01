@@ -15,33 +15,75 @@ _DUMMY_DICT_KEY = "__dummy_key__"
 
 
 class DelayedHostInts:
-    """Snapshot a persistent vector of device integers on its producing stream."""
+    """Snapshot a persistent vector of device integers on its producing stream.
 
-    def __init__(self, source: torch.Tensor) -> None:
+    With ``ring_size=1`` (default), ``step()`` drains the previous slot before
+    issuing the next copy. With ``ring_size > 1``, ``step_nonblocking()`` uses
+    a ring of pinned host slots and only drains events that have already
+    completed (``.query()``), avoiding per-step CPU stalls under overlap
+    scheduling while ``drain_all()`` synchronously flushes every pending slot.
+    """
+
+    def __init__(self, source: torch.Tensor, *, ring_size: int = 1) -> None:
+        if ring_size < 1:
+            raise ValueError(f"ring_size must be >= 1, got {ring_size}")
         self._source = source
         self._module = torch.get_device_module(source.device)
-        self._host = torch.empty_like(
-            source, device="cpu", pin_memory=source.device.type != "cpu"
-        )
-        self._copy_done = self._module.Event()
-        self._pending = False
+        self._ring_size = int(ring_size)
+        pin = source.device.type != "cpu"
+        self._hosts = [
+            torch.empty_like(source, device="cpu", pin_memory=pin)
+            for _ in range(self._ring_size)
+        ]
+        self._events = [self._module.Event() for _ in range(self._ring_size)]
+        self._metas: list[Any] = [None] * self._ring_size
+        self._head = 0
+        self._count = 0
+
+    def _pop(self) -> tuple[list[int], Any]:
+        slot = self._head
+        result = self._hosts[slot].tolist(), self._metas[slot]
+        self._metas[slot] = None
+        self._head = (slot + 1) % self._ring_size
+        self._count -= 1
+        return result
+
+    def _enqueue(self, meta: Any) -> None:
+        slot = (self._head + self._count) % self._ring_size
+        self._hosts[slot].copy_(self._source, non_blocking=True)
+        self._events[slot].record(self._module.current_stream(self._source.device))
+        self._metas[slot] = meta
+        self._count += 1
 
     def drain(self) -> list[int] | None:
-        if not self._pending:
+        if not self._count:
             return None
-        self._copy_done.synchronize()
-        self._pending = False
-        return self._host.tolist()
+        self._events[self._head].synchronize()
+        return self._pop()[0]
+
+    def drain_all(self) -> list[tuple[list[int], Any]]:
+        out = []
+        while self._count:
+            self._events[self._head].synchronize()
+            out.append(self._pop())
+        return out
 
     def step(self) -> list[int] | None:
         value = self.drain()
-
-        # The producing stream orders this read before the next forward's
-        # writes. Drain the event before the next use of the pinned slot.
-        self._host.copy_(self._source, non_blocking=True)
-        self._copy_done.record(self._module.current_stream(self._source.device))
-        self._pending = True
+        self._enqueue(None)
         return value
+
+    def step_nonblocking(self, meta: Any = None) -> list[tuple[list[int], Any]]:
+        ready = []
+        while self._count:
+            event = self._events[self._head]
+            if not event.query():
+                if self._count < self._ring_size:
+                    break
+                event.synchronize()
+            ready.append(self._pop())
+        self._enqueue(meta)
+        return ready
 
 
 @dataclass(slots=True, kw_only=True)
@@ -53,7 +95,11 @@ class FutureTensors:
 
     @classmethod
     def device_to_host(
-        cls, xs_device: _TensorOrDict, *, d2h_stream: torch.Stream
+        cls,
+        xs_device: _TensorOrDict,
+        *,
+        d2h_stream: torch.Stream,
+        host_pool: Optional[dict[str, torch.Tensor]] = None,
     ) -> FutureTensors:
         if not isinstance(xs_device, dict):
             xs_device = {_DUMMY_DICT_KEY: xs_device}
@@ -89,10 +135,21 @@ class FutureTensors:
             key: x.detach().clone() for key, x in tensors_device.items()
         }
 
-        tensors_host = {
-            key: torch.empty(x.shape, dtype=x.dtype, pin_memory=True)
-            for key, x in tensors_device.items()
-        }
+        tensors_host: dict[str, torch.Tensor] = {}
+        pin = device.type != "cpu"
+        for key, x in tensors_device.items():
+            cached = host_pool.get(key) if host_pool is not None else None
+            if (
+                cached is not None
+                and cached.shape == x.shape
+                and cached.dtype == x.dtype
+            ):
+                tensors_host[key] = cached
+            else:
+                buf = torch.empty(x.shape, dtype=x.dtype, pin_memory=pin)
+                if host_pool is not None:
+                    host_pool[key] = buf
+                tensors_host[key] = buf
 
         device_module = torch.get_device_module(device)
         d2h_stream.wait_stream(device_module.current_stream(device))
@@ -108,7 +165,10 @@ class FutureTensors:
             _retained_device_clones=tensors_device_cloned,
         )
 
-    def wait(self) -> _TensorOrDict:
+    def is_ready(self) -> bool:
+        return self._event is None or bool(self._event.query())
+
+    def wait(self, *, already_ready: bool = False) -> _TensorOrDict:
         data = self._data
         event = self._event
         retained_device_clones = self._retained_device_clones
@@ -119,9 +179,10 @@ class FutureTensors:
         if data is None or event is None:
             raise RuntimeError("FutureTensors.wait() was called more than once")
 
-        # Releasing clones AFTER event.synchronize() so the d2h copy
-        # finishes reading from them before they become free-able.
-        event.synchronize()
+        # Releasing clones AFTER event completion so the d2h copy finishes
+        # reading from them before they become free-able.
+        if not already_ready:
+            event.synchronize()
         del retained_device_clones
 
         if _DUMMY_DICT_KEY in data:
@@ -136,8 +197,9 @@ class DelayedDeviceHostHandler:
 
     d2h_stream: torch.Stream
     _future: Optional[FutureTensors] = field(default=None)
+    _host_pool: dict[str, torch.Tensor] = field(default_factory=dict)
 
-    def drain(self, *, postprocess_on_host: Callable[[_TensorOrDict], None]) -> None:
+    def drain(self, postprocess_on_host: Callable[[_TensorOrDict], None]) -> None:
         pending, self._future = self._future, None
         if pending is not None:
             postprocess_on_host(pending.wait())
@@ -147,15 +209,25 @@ class DelayedDeviceHostHandler:
         *,
         compute_on_device: Callable[[], Optional[_TensorOrDict]],
         postprocess_on_host: Callable[[_TensorOrDict], None],
+        blocking: bool = True,
     ) -> None:
-        self.drain(postprocess_on_host=postprocess_on_host)
-
-        # Must run on current stream, not d2h stream
-        device_data = compute_on_device()
-
-        if device_data is None:
-            self._future = None
+        pending = self._future
+        ready = pending is not None and pending.is_ready()
+        if pending is not None and not blocking and not ready:
+            # Only wait for the pinned pool if another snapshot is due.
+            device_data = compute_on_device()
+            if device_data is None:
+                return
+            self.drain(postprocess_on_host)
         else:
+            if pending is not None:
+                self._future = None
+                postprocess_on_host(pending.wait(already_ready=ready))
+            device_data = compute_on_device()
+
+        if device_data is not None:
             self._future = FutureTensors.device_to_host(
-                device_data, d2h_stream=self.d2h_stream
+                device_data,
+                d2h_stream=self.d2h_stream,
+                host_pool=self._host_pool,
             )

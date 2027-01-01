@@ -9,7 +9,12 @@ from unittest.mock import MagicMock, Mock
 import torch
 
 from sglang.kernels.ops.kv_canary.consts import to_signed_int64
-from sglang.srt.kv_canary.prefix import ExpectedPrefix, PrefixChecker, PrefixObservation
+from sglang.srt.kv_canary.prefix import (
+    ExpectedPrefix,
+    PrefixChecker,
+    PrefixObservation,
+    PrefixStep,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -178,9 +183,8 @@ class TestPrefix(CustomTestCase):
                     )
                     result = Scheduler.run_batch(scheduler, batch)
                     self.assertEqual(result.copy_done is not None, overlap)
-                    self.assertEqual(
-                        result.prefix_observation.pairs.is_cpu, overlap or pp > 1
-                    )
+                    # Single-stage non-overlap also uses the pinned prefix ring.
+                    self.assertTrue(result.prefix_observation.pairs.is_cpu)
                     pending.append((batch, result))
                 scratch.zero_()
                 self.assertEqual(self.manager.prefix_result.call_count, 2)
@@ -190,6 +194,86 @@ class TestPrefix(CustomTestCase):
                 self.check.drain()
         for counts in self.check.counters:
             self.assertEqual(counts["matched"], 6)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and not torch.version.hip, "CUDA ring"
+    )
+    def test_pinned_prefix_slot_ownership(self):
+        from contextlib import nullcontext
+
+        source = torch.tensor([[self.good], [self.good]], device="cuda")
+        self.manager.prefix_result = Mock(return_value=source)
+
+        def capture():
+            step = PrefixStep(1, 4, (3,), (0,))
+            self.check._pending_lanes += 1
+            batch = NS(prefix_step=step, launched_reqs=(self.req,))
+            result = NS()
+            self.check.on_result_ready(batch, result, async_copy=False)
+            self.assertGreaterEqual(step._ring_slot, 0)
+            return batch, result
+
+        # Even a failure after enqueue but before recording the event must
+        # not free a buffer while its host copy is pending.
+        event = Mock()
+        event.record.side_effect = RuntimeError("event record")
+        self.check._capture_ring_dev_type = "cuda"
+        self.check._capture_ring_events[0] = event
+        with self.assertRaisesRegex(RuntimeError, "event record"):
+            capture()
+        self.assertFalse(any(self.check._owners))
+        self.check._capture_ring_events[0] = None
+        with self.assertRaisesRegex(RuntimeError, "missing 1 launched"):
+            self.check.drain()
+
+        for mode in ("log", "raise"):
+            self.manager.config.mode = mode
+
+            def error():
+                return (
+                    self.assertRaises(RuntimeError)
+                    if mode == "raise"
+                    else nullcontext()
+                )
+
+            for reason in ("lane_count", "mixed", "shape", "dropped", "retracted"):
+                with self.subTest(mode=mode, reason=reason):
+                    b, r = capture()
+                    obs = r.prefix_observation
+                    if reason == "lane_count":
+                        b.launched_reqs = ()
+                    elif reason == "mixed":
+                        b.prefix_step.ends_pending = True
+                    elif reason == "shape":
+                        obs.pairs = obs.pairs[:, :0]
+                    elif reason == "retracted":
+                        b.prefix_step.retractions = (-1,)
+                    if reason == "dropped":
+                        with error():
+                            self.check.drain()
+                    elif reason == "retracted":
+                        self.check.consume(b, r)
+                    else:
+                        with error():
+                            self.check.consume(b, r)
+                    self.assertIsNone(obs.copy_done)
+                    self.assertFalse(any(self.check._owners))
+                    self.assertEqual(self.check._pending_lanes, 0)
+
+            first, old = capture()
+            other, current = capture()
+            with error():
+                self.check.consume(first, current)
+            self.assertIsNotNone(current.prefix_observation.copy_done)
+            self.check.consume(other, current)
+            for _ in range(self.check._capture_ring_size):
+                b, r = capture()
+                with error():
+                    self.check.consume(first, old)
+                self.assertIsNotNone(r.prefix_observation.copy_done)
+                self.check.consume(b, r)
+            self.assertFalse(any(self.check._owners))
+            self.assertEqual(self.check._pending_lanes, 0)
 
     def test_coherent_substitution_and_wrong_end(self):
         for bad, reason in (

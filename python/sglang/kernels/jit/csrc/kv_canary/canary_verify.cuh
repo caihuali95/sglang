@@ -13,6 +13,7 @@
 #include "canary_common.cuh"
 #include "canary_offsets.cuh"
 #include <cstdint>
+#include <cstdio>
 
 namespace sglang {
 
@@ -389,4 +390,62 @@ struct CanaryVerifyKernel {
 };
 
 }  // namespace canary
+
+}  // namespace sglang
+
+// Keep this device assertion enabled in release builds without changing other kernels.
+#pragma push_macro("NDEBUG")
+#pragma push_macro("assert")
+#undef NDEBUG
+#include <cassert>
+
+namespace sglang {
+namespace canary {
+
+__global__ void canary_phase_check_kernel(
+    int32_t* phase_ptr,
+    const int32_t* enable_assert_ptr,
+    int32_t expect_phase,
+    int32_t next_phase,
+    int32_t caller_tag) {
+  const int32_t cur = *phase_ptr;
+  if (*enable_assert_ptr != 0 && cur != expect_phase) {
+    printf(
+        "[SimplePhaseChecker FAIL] caller_tag=%d expect=%d next=%d actual=%d\n",
+        caller_tag,
+        expect_phase,
+        next_phase,
+        cur);
+    assert(cur == expect_phase && "SimplePhaseChecker: phase mismatch");
+  }
+  *phase_ptr = next_phase;
+}
+
+#pragma pop_macro("assert")
+#pragma pop_macro("NDEBUG")
+
+inline void canary_phase_check_cuda(
+    tvm::ffi::TensorView phase,
+    tvm::ffi::TensorView enable_assert,
+    int64_t expect_phase,
+    int64_t next_phase,
+    int64_t caller_tag) {
+  using namespace host;
+
+  SymbolicDevice device_;
+  device_.set_options<kDLGPU>();
+  TensorMatcher({}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(phase);
+  TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(enable_assert);
+
+  LaunchKernel(1, 1, device_.unwrap())(
+      canary_phase_check_kernel,
+      static_cast<int32_t*>(phase.data_ptr()),
+      static_cast<const int32_t*>(enable_assert.data_ptr()),
+      static_cast<int32_t>(expect_phase),
+      static_cast<int32_t>(next_phase),
+      static_cast<int32_t>(caller_tag));
+}
+
+}  // namespace canary
+
 }  // namespace sglang
