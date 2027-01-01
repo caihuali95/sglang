@@ -2019,6 +2019,12 @@ class Scheduler(
         if (
             self.disaggregation_mode == DisaggregationMode.DECODE
         ):  # *8 headroom for MiniMax-M3; *2 for other models.
+            # Initialize the opt-in, single-host TP exchange before any request.
+            # Reserve four detector flags per row for up to 32 arrivals.
+            if self._canary_managers:
+                self._canary_admission_exchange = get_shm_exchange(
+                    self.attn_tp_cpu_group, kind="canary_admission", width=4 * 32
+                )
             buffer_multiplier = (
                 8 if is_minimax_sparse(self.model_config.hf_config) else 2
             )

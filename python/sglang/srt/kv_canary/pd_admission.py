@@ -1160,6 +1160,7 @@ def reduce_and_decide_dual_run(
     eligible_mask: Optional[Sequence[bool]] = None,
     metrics_sink: Optional[CanaryMetricsSink] = None,
     all_reduce_fn=None,
+    flag_exchange=None,
 ) -> DualRunDecision:
     """Reduce 4 independent columns across TP ranks via MAX before any drop."""
     if num_reqs == 0:
@@ -1171,8 +1172,15 @@ def reduce_and_decide_dual_run(
         + list(canary_eval.fail)
         + list(canary_eval.unavail)
     )
-    reducer = all_reduce_fn if all_reduce_fn is not None else all_reduce_flags
-    reduced = reducer(packed, tp_cpu_group, dist.ReduceOp.MAX)
+    if flag_exchange is not None and len(packed) <= flag_exchange.width:
+        # Publish every cell on every call, including when a smaller batch
+        # follows a larger one. A rank cannot act until all peers have voted.
+        padded = packed + [0] * (flag_exchange.width - len(packed))
+        rows = flag_exchange.allgather(padded)
+        reduced = [max(col) for col in zip(*rows, strict=True)][: len(packed)]
+    else:
+        reducer = all_reduce_fn if all_reduce_fn is not None else all_reduce_flags
+        reduced = reducer(packed, tp_cpu_group, dist.ReduceOp.MAX)
     g_cs_fail = reduced[0:num_reqs]
     g_cs_unavail = reduced[num_reqs : 2 * num_reqs]
     g_cn_fail = reduced[2 * num_reqs : 3 * num_reqs]
