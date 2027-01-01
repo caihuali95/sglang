@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import uuid
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -433,6 +434,7 @@ class KVCacheConfigurator:
     token_to_kv_pool: Optional[KVCache] = None
     draft_parallel_layout: DraftParallelLayout | None = None
     draft_runners: tuple[ModelRunner, ...] = ()
+    draft_producer: Optional[str] = None
     fixed_kv_overhead_bytes_fn: Optional[Callable[[int], int]] = None
     draft_model_idx: Optional[int] = None
     # Published by the pool configurator after sizing succeeds.
@@ -4947,6 +4949,24 @@ def is_post_capture_kv_active(
     return recorded_auto_kv_sizing(server_args).active and current_platform.is_cuda()
 
 
+def _draft_producer(
+    runners: tuple[ModelRunner, ...], tp_group: GroupCoordinator
+) -> str:
+    """Share one L3 identity across replicas, even for mutable local weights."""
+    versions = tuple(r.loader.weights_version for r in runners)
+    producer = msgspec.json.encode(versions).decode() if all(versions) else None
+    if tp_group.world_size == 1:
+        return producer or f"load-{uuid.uuid4().hex}"
+
+    # Every rank participates even if only some loaders resolved their weights.
+    # A load-scoped key must agree with the elected writer of replicated pages.
+    nonce = uuid.uuid4().hex if tp_group.rank_in_group == 0 else None
+    peers = tp_group.all_gather_object((producer, nonce))
+    if producer and all(version == producer for version, _ in peers):
+        return producer
+    return f"load-{peers[0][1]}"
+
+
 def build_kv_cache_configurator(
     model_runner: ModelRunner,
     *,
@@ -5004,6 +5024,11 @@ def build_kv_cache_configurator(
         ),
         draft_parallel_layout=draft_parallel_layout,
         draft_runners=draft_runners,
+        draft_producer=(
+            _draft_producer(draft_runners, get_parallel().tp_group)
+            if draft_runners and get_memory().enable_unified_memory
+            else None
+        ),
         fixed_kv_overhead_bytes_fn=fixed_kv_overhead_bytes_fn,
         is_hybrid_swa=model_runner.is_hybrid_swa,
         is_hybrid_swa_compress=model_runner.is_hybrid_swa_compress,

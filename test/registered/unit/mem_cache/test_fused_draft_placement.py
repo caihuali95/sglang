@@ -643,6 +643,43 @@ class _MinusOneWindowDraft:
         return self.sliding_layer_window_size(self.config)
 
 
+class TestDraftProducer(CustomTestCase):
+    @staticmethod
+    def _runners(*versions):
+        return tuple(
+            SimpleNamespace(loader=SimpleNamespace(weights_version=v)) for v in versions
+        )
+
+    def test_runner_order_and_multiplicity_are_part_of_the_producer(self):
+        group = SimpleNamespace(world_size=1)
+
+        def producer(*versions):
+            return kcc._draft_producer(self._runners(*versions), group)
+
+        self.assertEqual(producer("a", "b"), producer("a", "b"))
+        for versions in (("b", "a"), ("a", "c"), ("a",), ("a", "b", "b")):
+            self.assertNotEqual(producer("a", "b"), producer(*versions))
+
+    def test_replicas_share_unknown_weights_only_within_one_load(self):
+        def load():
+            peers = []
+
+            def gather(local):
+                peers.append(local)
+                return peers + [(None, None)] * (2 - len(peers))
+
+            group = SimpleNamespace(
+                world_size=2, rank_in_group=0, all_gather_object=gather
+            )
+            runners = self._runners("a", None)
+            writer = kcc._draft_producer(runners, group)
+            group.rank_in_group = 1
+            self.assertEqual(kcc._draft_producer(runners, group), writer)
+            return writer
+
+        self.assertNotEqual(load(), load())
+
+
 class TestFusedDraftDecision(CustomTestCase):
     """The target's boot decision over a host whose full sub-pool fuses."""
 
@@ -829,6 +866,7 @@ class TestFusedDraftDecision(CustomTestCase):
                     spec_algorithm=cfg.spec_algorithm,
                 ),
             )
+            cfg.draft_producer = None
             return cfg._fused_draft_decision()
 
     def test_a_draft_window_is_placed_by_the_drafts_own_rule(self):

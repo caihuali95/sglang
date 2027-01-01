@@ -27,6 +27,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -1006,6 +1007,25 @@ def filter_safetensors_files_by_weight_name(
                 kept.append(path)
     # Preserve the model's existing missing-weight validation on empty selection.
     return kept or hf_weights_files
+
+
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def selected_weights_version(
+    *, folder: str, files: Sequence[str], from_hub: bool
+) -> Optional[str]:
+    """Identify the resolved Hub snapshot and selected shards, independent of
+    their load order. A mutable path or file timestamp cannot identify weights.
+    """
+    commit = os.path.basename(os.path.normpath(folder))
+    if not from_hub or not _COMMIT.fullmatch(commit) or not files:
+        return None
+    names = sorted(os.path.relpath(path, folder) for path in files)
+    if any(name == ".." or name.startswith("../") for name in names):
+        return None
+    digest = hashlib.sha256(json.dumps(names).encode()).hexdigest()[:24]
+    return f"{commit}:{digest}"
 
 
 # For models like Mistral-7B-v0.3, there are both sharded
