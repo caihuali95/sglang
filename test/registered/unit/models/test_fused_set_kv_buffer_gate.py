@@ -9,6 +9,8 @@ import torch
 
 from sglang.srt.layers import radix_attention
 from sglang.srt.layers.attention import fused_set_kv_buffer
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.router import KVLayerRouter
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -78,6 +80,45 @@ class TestCudaFusedStoreGate(CustomTestCase):
             with self.subTest(pool=name):
                 self.assertEqual(pools[name].layer_router.flat_token_rows, fused)
                 self.assertEqual(_cuda_gate(pools[name]), fused)
+
+
+def _hip_gate(pool, dcp_kv_mask=None) -> bool:
+    with (
+        patch.object(fused_set_kv_buffer, "_is_hip", True),
+        patch.object(fused_set_kv_buffer, "_is_cuda", False),
+        patch.object(
+            fused_set_kv_buffer,
+            "get_parallel",
+            return_value=SimpleNamespace(dcp_enabled=False),
+        ),
+        patch.object(fused_set_kv_buffer, "get_token_to_kv_pool", return_value=pool),
+    ):
+        return fused_set_kv_buffer.enable_fused_set_kv_buffer(
+            SimpleNamespace(dcp_kv_mask=dcp_kv_mask)
+        )
+
+
+class TestPagedOnlyRows(CustomTestCase):
+    def test_a_layout_without_flat_rows_stores_through_the_pool(self):
+        """The fused store writes a row at its slot in the flat buffer, which a
+        layout whose rows are a region of each page does not have."""
+        for paged_kv_only in (False, True):
+            pool = SimpleNamespace(dtype=torch.bfloat16)
+            pool.layer_router = KVLayerRouter.from_layer_maps(
+                pool,
+                [
+                    (
+                        IdSpaceKind.FULL,
+                        SimpleNamespace(paged_kv_only=paged_kv_only),
+                        {0: 0},
+                    )
+                ],
+            )
+            with self.subTest(paged_kv_only=paged_kv_only):
+                self.assertEqual(pool.layer_router.paged_kv_only, paged_kv_only)
+                self.assertEqual(pool.layer_router.flat_token_rows, not paged_kv_only)
+                self.assertEqual(_cuda_gate(pool), not paged_kv_only)
+                self.assertEqual(_hip_gate(pool), not paged_kv_only)
 
 
 class TestRadixAttentionRopeStore(CustomTestCase):
