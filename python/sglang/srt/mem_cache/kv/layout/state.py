@@ -330,7 +330,7 @@ class StateView:
         )
         if spec.draft_part is not None:
             begin = spec.draft_offset_in_entry()
-            end = begin + draft_state_entry_layout(spec.draft_part).entry_bytes
+            end = begin + spec.draft_entry_layout().entry_bytes
             self._checkpoint_extra_buffers += (arena.entries(spec.name)[:, begin:end],)
         for part in spec.extra_parts:
             self.extra_views[part.name].select(part.row_axis, 0).fill_(part.reset_value)
