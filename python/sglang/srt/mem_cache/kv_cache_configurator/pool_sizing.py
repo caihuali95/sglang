@@ -398,7 +398,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         )
 
         if kvc.draft_runners:
-            fused_full_entry = kvc.fused_entry_bytes("full")
+            fused_full_entry = kvc.planned_entry_bytes("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
             elif num_layers > 0:
@@ -1171,10 +1171,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 * bf16_size
             )
 
-        self._fused_full_entry = kvc.fused_entry_bytes("full")
+        self._fused_full_entry = kvc.planned_entry_bytes("full")
         window = kvc.target_window_sub_pool()
         self._fused_swa_entry = (
-            None if window is None else kvc.fused_entry_bytes(window)
+            None if window is None else kvc.planned_entry_bytes(window)
         )
         self._draft_full_cell_bytes = 0
         self._draft_swa_cell_bytes = 0

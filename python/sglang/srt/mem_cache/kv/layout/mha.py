@@ -4,7 +4,7 @@ typed view that reads and stores them over a band of a `KVArena`."""
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -68,8 +68,6 @@ class MHASubPoolSpec(SubPoolSpec):
     The slot stride stays the one entry, so host and draft views are indexed
     by the same physical token id; only their offsets differ.
     """
-
-    zero_units_on_handout: ClassVar[bool] = True
 
     head_num: int
     head_dim: int
@@ -272,7 +270,6 @@ class MHAView(MHAKVView):
         self.is_mxfp8 = spec.is_mxfp8
         if self.is_mxfp8:
             self.k_scale_buffer, self.v_scale_buffer = scales
-        self._has_draft_parts = spec.draft_part is not None
         self._bind(
             arena=arena,
             sub_pool=spec.name,
@@ -601,17 +598,7 @@ class MHAView(MHAKVView):
     # -- host transfer and PD --
 
     def host_layout(self):
-        from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
-
-        if self._has_draft_parts or self.is_mxfp8:
-            return page_envelope_host_layout(
-                self._arena,
-                self._sub_pool_name,
-                self.size
-                if self.host_capacity_tokens is None
-                else self.host_capacity_tokens,
-                self.page_size,
-            )
+        """The per-layer host projection: the target's K and V rows."""
         (info,) = self.get_device_pool_infos()
         return MHAHostLayout(
             buffer_info=info.buffer_info,
@@ -728,7 +715,6 @@ class DraftMHAView(MHAView):
         owner: str,
         layer_lanes: "dict[int, int]",
     ):
-        self._has_draft_parts = True
         part = host_spec.draft_part
         assert part is not None, (
             f"sub-pool {host_spec.name!r} carries no fused draft part"

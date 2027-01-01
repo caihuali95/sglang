@@ -492,7 +492,7 @@ def _fused_plan(cfg, placement, host):
         "_fused_draft_decision",
         return_value=FusedDraftDecision(placement=placement),
     ):
-        entry_bytes = cfg.fused_entry_bytes(host)
+        entry_bytes = cfg.planned_entry_bytes(host)
     plan = plan_kv_storage(
         cfg._kv_layer_decls(), page_size=cfg.page_size, fused_draft=placement
     )
@@ -564,7 +564,9 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
         cfg.use_mla_backend = False
         cfg.kv_cache_dtype = _DTYPE
         cfg.kv_cache_dtype_str = None
-        cfg.page_size = 1
+        # Pages of 16 tokens, so a price of a whole page rather than of one
+        # token's entry shows.
+        cfg.page_size = 16
         cfg.layer_info = SimpleNamespace(
             start_layer=0,
             end_layer=4,
@@ -626,6 +628,30 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
         )
         self.assertIs(spec.draft_part, placement.parts["window_128"])
         self.assertEqual(entry_bytes, spec.entry_bytes())
+
+    def test_mxfp8_scale_rows_are_the_targets_own(self):
+        """A planned entry is priced only where rows the target does not write
+        ride. With a draft in the window, the MXFP8 full sub-pool, whose scale
+        rows the target writes, keeps None; the window prices two layers of
+        8 x 128 K and V values with their 8 x 4 exponent bytes each, then the
+        draft's rows."""
+        cfg = self._configurator()
+        cfg.kv_cache_dtype = torch.float8_e4m3fn
+        cfg.kv_cache_dtype_str = "mxfp8"
+        # MXFP8 rows take 128 values a head.
+        cfg.model_config.head_dim = cfg.model_config.v_head_dim = 128
+        cfg.model_config.swa_head_dim = cfg.model_config.swa_v_head_dim = 128
+        geometry = MHAGeometry(
+            head_num=4, head_dim=64, v_head_dim=64, kv_cache_dtype=_DTYPE
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"window_128": [1]}, geometries={"window_128": geometry}
+        )
+        with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
+            entries = [
+                _fused_plan(cfg, placement, name)[1] for name in ("full", "window_128")
+            ]
+        self.assertEqual(entries, [None, 2 * (2 * 1024 + 2 * 32) + 1024])
 
 
 class _RawWindowDraft:
