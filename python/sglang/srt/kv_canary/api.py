@@ -19,6 +19,7 @@ from sglang.srt.kv_canary.pd_labels import (
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.kv_canary.runner.injected_draft import InjectedDraftCanary
 from sglang.srt.kv_canary.state_canary import (
     StateCanaryManager,
     enumerate_mamba_pool_entries,
@@ -57,12 +58,19 @@ def install_canary(
     )
     perturb_config = PerturbConfig.from_env()
     device = torch.device(model_runner.device)
-    # EAGLE draft worker pools rotate input_ids so slot ``p`` stores K/V for the token at position ``p+1``;
-    # multi-layer EAGLE's step k runner rotates them k + 1 times. Target pools have no such shift.
-    # The exact verifier applies this shift within the lane’s packed history.
+    # EAGLE draft worker pools rotate input_ids so slot ``p`` stores K/V for the
+    # token at position ``p + 1`` (multi-layer EAGLE step k rotates k + 1 times).
+    # Injected-draft algorithms (DFLASH / DSPARK) write projected target hidden
+    # states directly at unshifted logical positions (offset 0). Target pools
+    # always have offset 0.
+    spec_algo = get_spec().speculative_algorithm
+    is_injected_draft = model_runner.is_draft_worker and spec_algo in (
+        "DFLASH",
+        "DSPARK",
+    )
     draft_step = model_runner.draft_model_idx or 0
     kv_token_id_vs_position_offset = (
-        1 + draft_step if model_runner.is_draft_worker else 0
+        0 if (not model_runner.is_draft_worker or is_injected_draft) else 1 + draft_step
     )
     storage = StaticCanaryStorage.attach(
         pool=model_runner.token_to_kv_pool,
@@ -149,7 +157,13 @@ def install_canary(
                 "MambaPool entries were attached"
             )
 
-    _attach_to_model_runner(model_runner=model_runner, manager=manager)
+    if is_injected_draft:
+        # DFLASH / DSPARK draft forwards write transient query rows during
+        # proposal; committed draft KV is stamped and sealed after target-hidden
+        # injection via InjectedDraftCanary instead of EAGLE's forward bracket.
+        manager.attach_injected_draft(InjectedDraftCanary(draft_manager=manager))
+    else:
+        _attach_to_model_runner(model_runner=model_runner, manager=manager)
 
     # Single-line summary of every knob that controls canary behavior at boot time.
     # Disaggregation mode is included so PD logs are unambiguous about which side this is.

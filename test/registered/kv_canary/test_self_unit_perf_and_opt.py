@@ -24,6 +24,7 @@ from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.prefix import ExpectedPrefix, PrefixChecker, PrefixStep
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.kv_canary.runner.injected_draft import InjectedDraftCanary
 from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kv_canary.runner_test_base import make_perturb_config, make_prefix_req
@@ -283,6 +284,57 @@ class TestFusedCandidateGatherAndPrefixAsync(CustomTestCase):
 
 
 class TestDraftVerifyStride(CustomTestCase):
+    def test_default_stride_catches_inter_step_draft_mutation_and_opt_in_stride_skips_between(
+        self,
+    ):
+        device = _device()
+        for stride in (1, 3):
+            with self.subTest(stride=stride):
+                mgr, k_cache, req_pool = _make_manager(
+                    device=device,
+                    mode=CanaryMode.RAISE,
+                    hash_mode=RealKvHashMode.PARTIAL,
+                    is_draft=True,
+                    draft_verify_stride=stride,
+                )
+                injected = InjectedDraftCanary(draft_manager=mgr)
+                req_pool.req_to_token[1, :4] = torch.tensor(
+                    [1, 2, 3, 4], dtype=torch.int32, device=device
+                )
+                k_cache[1:5].fill_(1.0)
+                injected.commit_prefill_rows(
+                    req_pool_indices=torch.tensor(
+                        [1], dtype=torch.int64, device=device
+                    ),
+                    prefix_lens=torch.tensor([0], dtype=torch.int64, device=device),
+                    extend_lens=torch.tensor([4], dtype=torch.int64, device=device),
+                    input_ids=torch.tensor(
+                        [11, 12, 13, 14], dtype=torch.int64, device=device
+                    ),
+                    positions=torch.tensor(
+                        [0, 1, 2, 3], dtype=torch.int64, device=device
+                    ),
+                    cache_loc=torch.tensor(
+                        [1, 2, 3, 4], dtype=torch.int64, device=device
+                    ),
+                )
+
+                req_idx = torch.tensor([1], dtype=torch.int64, device=device)
+                pref = torch.tensor([4], dtype=torch.int64, device=device)
+
+                def verify():
+                    injected.verify_cached_prefix(
+                        req_pool_indices=req_idx, prefix_lens=pref
+                    )
+                    injected.manager.drain()
+
+                verify()
+                k_cache[2].view(torch.uint8)[0] ^= 0x01
+                for _ in range(stride - 1):
+                    verify()
+                with self.assertRaises(RuntimeError):
+                    verify()
+
     def test_draft_verify_stride_rejects_nonpositive_value(self):
         from unittest import mock
 

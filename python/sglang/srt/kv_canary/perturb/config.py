@@ -26,6 +26,9 @@ class PerturbConfig:
     state_post_forward_prob: float = 0.0
     state_component: str | None = None
     state_rank: int = -1
+    draft_post_commit_prob: float = 0.0
+    draft_pre_verify_prob: float = 0.0
+    draft_rank: int = -1
 
     @classmethod
     def from_env(cls) -> PerturbConfig:
@@ -50,6 +53,9 @@ class PerturbConfig:
             state_post_forward_prob=envs.SGLANG_KV_CANARY_PERTURB_STATE_POST_FORWARD_PROB.get(),
             state_component=state_component,
             state_rank=envs.SGLANG_KV_CANARY_PERTURB_STATE_RANK.get(),
+            draft_post_commit_prob=envs.SGLANG_KV_CANARY_PERTURB_DRAFT_POST_COMMIT_PROB.get(),
+            draft_pre_verify_prob=envs.SGLANG_KV_CANARY_PERTURB_DRAFT_PRE_VERIFY_PROB.get(),
+            draft_rank=envs.SGLANG_KV_CANARY_PERTURB_DRAFT_RANK.get(),
             target_group_kind=_parse_target_group_kind_from_env(
                 raw=envs.SGLANG_KV_CANARY_PERTURB_TARGET_GROUP.get(),
                 real_kv_used_prob=real_kv_used_prob,

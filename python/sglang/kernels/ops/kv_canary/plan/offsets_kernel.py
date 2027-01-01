@@ -45,6 +45,7 @@ def launch_plan_offsets_kernel(
     observations: Optional[torch.Tensor] = None,
     num_tokens: int = 2**31 - 1,
     require_exact_writes: bool = False,
+    index_by_request: bool = False,
     rows: PhysicalRows | None = None,
     row_layout: torch.Tensor | None = None,
     first: int = 1,
@@ -81,6 +82,14 @@ def launch_plan_offsets_kernel(
             raise ValueError(
                 "kv-canary: expected contiguous int64 observations [lanes, 2] on the plan device"
             )
+    if index_by_request and (
+        rows is None
+        or rows.indptr is not None
+        or rows.origin is not None
+        or rows.page_size != 1
+        or rows.ids.shape != table_shape
+    ):
+        raise ValueError("Request-indexed reads require the original slot table")
     if (rows is None) != (row_layout is None):
         raise ValueError("Expected both attention rows and a forward layout")
     if rows is not None and (
@@ -135,6 +144,7 @@ def launch_plan_offsets_kernel(
         bs,
         BS_BLOCK=triton.next_power_of_2(max(1, bs)),
         REQUIRE_EXACT_WRITES=require_exact_writes,
+        INDEX_BY_REQUEST=index_by_request,
         SWA_WINDOW=int(swa_window_size),
         VERIFY_CAPACITY=verify_capacity,
         REQ_POOL_IDX_PADDING=REQ_POOL_IDX_PADDING,
@@ -280,6 +290,7 @@ def _plan_offsets_kernel(
     # Compile-time constants.
     BS_BLOCK: tl.constexpr,
     REQUIRE_EXACT_WRITES: tl.constexpr,
+    INDEX_BY_REQUEST: tl.constexpr,
     SWA_WINDOW: tl.constexpr,
     VERIFY_CAPACITY: tl.constexpr,
     REQ_POOL_IDX_PADDING: tl.constexpr,
@@ -370,12 +381,13 @@ def _plan_offsets_kernel(
     if ids is not None:
         # Read exactly one cached ID per nonempty request. HEAD and TAIL
         # use the same layout to load the remaining labels on demand.
-        present = has_prefix & (bs_offs < lanes)
+        row = rpi if INDEX_BY_REQUEST else bs_offs.to(tl.int64)
+        present = has_prefix & (row < lanes)
         if indptr is not None:
             base = tl.load(indptr + bs_offs, present, 0).to(tl.int64)
             stop = tl.load(indptr + bs_offs + 1, present, 0).to(tl.int64)
         else:
-            base = bs_offs.to(tl.int64) * stride
+            base = tl.where(present, row, 0) * stride
             stop = base + columns
         if origins is not None:
             origin = tl.load(origins + bs_offs, present, 0).to(tl.int64)
@@ -417,7 +429,7 @@ def _plan_offsets_kernel(
         seeds = tl.load(out_write_seed_slot_indices_ptr + bs_offs, bs_mask, -1)
     use_seed = (
         has_prefix
-        if observations is not None
+        if observations is not None or INDEX_BY_REQUEST
         else has_prefix & (write_lens > 0) & ~invalid
     )
     tl.store(

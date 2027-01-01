@@ -49,6 +49,7 @@ from sglang.srt.managers.auxiliary_output import append_auxiliary_output
 from sglang.srt.utils import create_device_stream
 
 if TYPE_CHECKING:
+    from sglang.srt.kv_canary.runner.injected_draft import InjectedDraftCanary
     from sglang.srt.kv_canary.state_canary import StateCanaryManager
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -98,6 +99,7 @@ class CanaryManager:
         self._active_capture_decode_state_bs: int = 0
         self._graph_decode_state_captured: bool = False
         self._graph_decode_state_missed_any: bool = False
+        self._injected_draft: Optional[InjectedDraftCanary] = None
         self._runner_ids = None
         self._decode_prefix_reuse_tokens: int = 0
         self._decode_prefix_reuse_reqs: int = 0
@@ -109,6 +111,7 @@ class CanaryManager:
         self._launch_capacities = launch_capacities
         self._req_to_token_pool = req_to_token_pool
         self._swa_window_size = swa_window_size
+        # Injected drafts also need the target boundary when sampling info is off.
         self._full_band_index = next(
             (i for i, band in enumerate(self._bands) if band.kind is PoolKind.FULL),
             None,
@@ -274,6 +277,13 @@ class CanaryManager:
         if reused_tokens > 0:
             self._decode_prefix_reuse_tokens += int(reused_tokens)
             self._decode_prefix_reuse_reqs += 1
+
+    @property
+    def injected_draft(self) -> Optional[InjectedDraftCanary]:
+        return self._injected_draft
+
+    def attach_injected_draft(self, injected_draft: InjectedDraftCanary) -> None:
+        self._injected_draft = injected_draft
 
     @property
     def state_canary(self) -> Optional[StateCanaryManager]:
@@ -454,6 +464,10 @@ class CanaryManager:
             self._model_forward_bracket_depth -= 1
 
     def snapshot(self, forward_batch: ForwardBatch) -> None:
+        # Injected drafts have no forward bracket to consume this snapshot.
+        # Only their committed rows are stamped after target verification.
+        if self._injected_draft is not None:
+            return
         self._active_single_forward_manager().snapshot(forward_batch)
         bs = int(forward_batch.batch_size)
         if (
@@ -484,6 +498,8 @@ class CanaryManager:
         The runner can publish read_done once all shared inputs are consumed.
         Both canary passes retain the same rows through the end of the forward.
         """
+        if self._injected_draft is not None:
+            return
         self._active_single_forward_manager().resolve(forward_batch, backend)
         if self._active_capture_decode_state_bs > 0 and self._state_canary is not None:
             full_labels = self._full_band_labels()
@@ -494,6 +510,17 @@ class CanaryManager:
                 runner_ids=self._runner_ids,
                 full_band_labels=full_labels,
             )
+
+    def step_injected_draft(self, *, observe_enable: bool = False) -> None:
+        """Pump delayed violation checks, enable-skip status, and periodic stats."""
+        if not self._init_finished or self._failed:
+            return
+        self._outer_step_counter += 1
+        if self._delayed_status is not None:
+            meta = (0,) if (observe_enable and self._single_forward_managers) else ()
+            for prev, prev_indices in self._delayed_status.step_nonblocking(meta=meta):
+                self._observe_status(prev, prev_indices)
+        self._stats_logger.step()
 
     @property
     def reads_shared_tables_after_forward(self) -> bool:

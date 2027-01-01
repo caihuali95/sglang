@@ -838,6 +838,20 @@ class DraftBlockProposer:
                 ),
                 reqs=batch.reqs,
             )
+        draft_canary = self.draft_model_runner.canary_manager
+        if (
+            draft_canary is not None
+            and draft_canary.injected_draft is not None
+            and getattr(
+                self.draft_model_runner.token_to_kv_pool, "swa_req_ring_size", None
+            )
+            is None
+        ):
+            draft_canary.injected_draft.verify_cached_prefix(
+                req_pool_indices=batch.req_pool_indices,
+                prefix_lens=prefix_lens,
+                req_to_token_pool=self.draft_model_runner.req_to_token_pool,
+            )
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(draft_forward_batch)
         # before_forward took runs_graph as whether the graph writes the staging.
