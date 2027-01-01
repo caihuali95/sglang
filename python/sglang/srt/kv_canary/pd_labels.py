@@ -7,7 +7,8 @@ wire key names the label format and the fingerprint recipe, so a peer that
 writes or checks labels another way refuses to pair rather than report every
 row it receives. A full band's entry that also carries an EAGLE draft's label
 rows, after the target's, says so in its key, so it never pairs with an entry
-of the target's rows alone.
+of the target's rows alone. Labels can accompany the last segment, so
+payload verification must also cover the earlier retained rows.
 """
 
 from __future__ import annotations
