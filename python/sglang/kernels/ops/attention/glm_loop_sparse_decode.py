@@ -19,7 +19,7 @@ from sglang.kernels.ops.attention.glm_loop_fp8_sparse_decode import (
     fp8_sparse_decode_supported,
     sparse_mla_decode_fp8,
 )
-from sglang.kernels.ops.kvcache.paged_rows import paged_layout
+from sglang.kernels.ops.kvcache.paged_rows import paged_rows
 
 _LOG2E = 1.4426950408889634
 _G = tl.constexpr(128)
@@ -140,7 +140,7 @@ def packed_fp8_decode_supported(
             kv.dtype != torch.float8_e4m3fn
             or kv.shape[-1] != _PACKED_FP8_ROW_DIM
             or not kv.is_contiguous()
-            or paged_layout(kv) is not None
+            or not paged_rows(kv).packed
         ):
             return False
     return True

@@ -6,7 +6,7 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
-from sglang.kernels.ops.kvcache.paged_rows import paged_layout
+from sglang.kernels.ops.kvcache.paged_rows import flat_row_view, paged_rows
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -73,12 +73,10 @@ def fused_mla_rope64_kv512_qpad(
         return
     src_k_nope = k_nope.view(n_tok, -1) if k_nope.ndim != 2 else k_nope
     src_k_pe = k_pe.view(n_tok, -1) if k_pe.ndim != 2 else k_pe
-    paged = paged_layout(kv_buffer)
-    if paged is None:
+    paged = paged_rows(kv_buffer)
+    if paged.packed:
         page_size, row_stride = 1, 0
-        buf = (
-            kv_buffer.view(kv_buffer.shape[0], -1) if kv_buffer.ndim != 2 else kv_buffer
-        )
+        buf = flat_row_view(kv_buffer)
     else:
         page_size, _, row_stride = paged
         buf = kv_buffer[:, 0, 0, :]
